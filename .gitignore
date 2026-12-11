@@ -1,0 +1,49 @@
+# Build & Packaging Outputs (distribute setup.exe via GitHub Releases)
+build/
+dist/
+out/
+CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+cmake_install.cmake
+install_manifest.txt
+
+# Compiled Binaries & Installer Artifacts
+*.exe
+*.dll
+*.zip
+*.msi
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.ilk
+*.exp
+
+# Local Scratch, CAD Exports & Private Samples
+picture_source/
+*_optimized/
+temp_session*/
+*.SLDPRT
+*.sldprt
+*.SLDASM
+*.sldasm
+*.STEP
+*.step
+*.stp
+*.dxf
+*.DXF
+*.x_t
+*.X_T
+
+# IDE & OS Files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.log
+*.tmp
+Thumbs.db
+.DS_Store
