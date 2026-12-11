@@ -2,7 +2,7 @@
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
-set "REMOTE_URL=https://github.com/Europaaaaaa/make-mechan-greater-again.git"
+set "REMOTE_URL=https://Europaaaaaa@github.com/Europaaaaaa/make-mechan-greater-again.git"
 
 echo ============================================================
 echo   Tunpo GitHub Publisher
@@ -53,7 +53,9 @@ if errorlevel 1 (
 )
 
 echo.
-echo [2/5] Configuring remote origin...
+echo [2/5] Configuring remote origin ^(account: Europaaaaaa^)...
+git config credential.useHttpPath true
+git config credential.https://github.com.username Europaaaaaa
 git remote get-url origin >nul 2>&1
 if errorlevel 1 (
     git remote add origin "%REMOTE_URL%"
