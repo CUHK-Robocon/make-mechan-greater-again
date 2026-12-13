@@ -32,7 +32,7 @@
 
 ## Quick Install (Windows x64)
 
-Download `Tunpo-<version>-win64-setup.exe` (or `Tunpo-<version>-win64-portable.zip`) from **[Releases](https://github.com/Europaaaaaa/make-mechan-greater-again/releases)** and run the installer.  
+Download `Tunpo-<version>-win64-setup.exe` (or `Tunpo-<version>-win64-portable.zip`) from **[Releases](https://github.com/CUHK-Robocon/make-mechan-greater-again/releases)** and run the installer.  
 SolidWorks is optional: STEP import, 2D/2.5D optimization, `.DXF`, `.STEP`, `.x_t`, and HTML reports work standalone; SolidWorks COM enables direct `.SLDPRT` opening and native cut-feature writeback.
 
 ---
