@@ -8,6 +8,7 @@
 #include "ui/BoardOptView.hpp"
 #include "ui/UiIcons.hpp"
 
+#include "core/I18n.hpp"
 #include "solver/Mesh2D.hpp"
 #include "solver/TrussOptimizer.hpp"
 
@@ -47,6 +48,22 @@ MaterialPreset resolveLockedMaterialPreset(const std::string& name) {
 }
 
 std::filesystem::path userOptDefaultsPath() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH] = {};
+    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return std::filesystem::path(buf) / "MechKit" / "user_opt_defaults.json";
+    }
+#endif
+    std::error_code ec;
+    auto tmp = std::filesystem::temp_directory_path(ec);
+    if (!ec && !tmp.empty()) {
+        return tmp / "MechKit_user_opt_defaults.json";
+    }
+    return {};
+}
+
+std::filesystem::path legacyUserOptDefaultsPath() {
 #ifdef _WIN32
     wchar_t buf[MAX_PATH] = {};
     DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
@@ -124,7 +141,11 @@ void BoardOptView::loadUserDefaults() {
 
     auto path = userOptDefaultsPath();
     std::error_code ec;
-    if (path.empty() || !std::filesystem::exists(path, ec)) return;
+    if (path.empty() || !std::filesystem::exists(path, ec)) {
+        auto legacy = legacyUserOptDefaultsPath();
+        if (legacy.empty() || !std::filesystem::exists(legacy, ec)) return;
+        path = legacy;
+    }
 
     std::ifstream ifs(path);
     if (!ifs.is_open()) return;
@@ -222,6 +243,9 @@ void BoardOptView::saveAllAsUserDefaults(const TopOptConfig& cfg) {
     userNumDefaults_["trussMergeLowStress"] = clean.trussMergeLowStress ? 1.0 : 0.0;
     userNumDefaults_["trussUniformSliverMerge"] = clean.trussUniformSliverMerge ? 1.0 : 0.0;
     userNumDefaults_["enforceSymmetry"] = clean.enforceSymmetry ? 1.0 : 0.0;
+    userNumDefaults_["useRotationalSymmetry"] = clean.useRotationalSymmetry ? 1.0 : 0.0;
+    userNumDefaults_["rotationalSymmetryLines"] = static_cast<double>(clean.rotationalSymmetryLines);
+    userNumDefaults_["rotationalAngleDeg"] = clean.rotationalAngleDeg;
     userNumDefaults_["mirrorPocketEdits"] = clean.mirrorPocketEdits ? 1.0 : 0.0;
     userNumDefaults_["useOnlySelectedHoles"] = clean.useOnlySelectedHoles ? 1.0 : 0.0;
     userNumDefaults_["autoSimpEnabled"] = clean.autoSimpEnabled ? 1.0 : 0.0;
@@ -314,6 +338,13 @@ void BoardOptView::applyUserDefaultsToConfig(TopOptConfig& cfg, const BoardGeome
     getBool("trussMergeLowStress", cfg.trussMergeLowStress);
     getBool("trussUniformSliverMerge", cfg.trussUniformSliverMerge);
     getBool("enforceSymmetry", cfg.enforceSymmetry);
+    getBool("useRotationalSymmetry", cfg.useRotationalSymmetry);
+    if (getNum("rotationalSymmetryLines", tmp)) {
+        cfg.rotationalSymmetryLines = std::clamp(static_cast<int>(std::lround(tmp)), 2, 12);
+    }
+    if (getNum("rotationalAngleDeg", tmp)) {
+        cfg.rotationalAngleDeg = std::clamp(tmp, 0.0, 180.0);
+    }
     getBool("mirrorPocketEdits", cfg.mirrorPocketEdits);
     getBool("useOnlySelectedHoles", cfg.useOnlySelectedHoles);
     getBool("autoSimpEnabled", cfg.autoSimpEnabled);
@@ -422,6 +453,15 @@ void BoardOptView::ensureBoardSetup(BodyRecord& rec) {
         }
         setup.config.customSymmetryAxis = TrussOptimizer::detectSymmetryAxis(*rec.boardInfo);
         setup.config.useCustomSymmetry = false;
+        if (setup.config.customSymmetryAxis.isCircular || setup.config.customSymmetryAxis.detectedRotOrder >= 2) {
+            if (userNumDefaults_.find("useRotationalSymmetry") == userNumDefaults_.end()) {
+                setup.config.useRotationalSymmetry = true;
+            }
+            if (userNumDefaults_.find("rotationalSymmetryLines") == userNumDefaults_.end()) {
+                int ord = setup.config.customSymmetryAxis.detectedRotOrder;
+                setup.config.rotationalSymmetryLines = (ord >= 2 && ord <= 12) ? ord : 6;
+            }
+        }
     }
     rec.optSetup = std::move(setup);
 }
@@ -906,8 +946,8 @@ void BoardOptView::render(LoadedSession& session, std::string& statusOut, bool& 
     bool is25D = (setup.config.mfgMode == ManufacturingMode::Pocket25D);
     if (labeledIconButton(ui::IconId::Mode2D, "##mode_2d", mode1Lbl,
                           is2D, ImVec4(0.16f, 0.50f, 0.86f, 1.0f),
-                          "Mode 1: 2D In-Plane Cutout", nullptr,
-                          "Laser, Waterjet & 2-Axis CNC:\nRemoves full-depth through-cut profiles on flat sheet stock subjected to in-plane tension, compression, and shear.")) {
+                          tr("Mode 1: 2D In-Plane Cutout"), nullptr,
+                          tr("Laser, Waterjet & 2-Axis CNC:\nRemoves full-depth through-cut profiles on flat sheet stock subjected to in-plane tension, compression, and shear."))) {
         setup.config.mfgMode = ManufacturingMode::Cutout2D;
         if (setup.config.method == OptMethod::Simp && setup.config.autoSimpEnabled) {
             SimpOptimizer::rebuildAutoBoundaryConditions(*activeRec->boardInfo, setup);
@@ -917,20 +957,20 @@ void BoardOptView::render(LoadedSession& session, std::string& statusOut, bool& 
     placeWrap(labeledIconBtnWidth(mode2Lbl) + kebabSpanW);
     if (labeledIconButton(ui::IconId::Mode25D, "##mode_25d", mode2Lbl,
                           is25D, ImVec4(0.74f, 0.46f, 0.14f, 1.0f),
-                          "Mode 2: 2.5D Pocketing & Ribs", nullptr,
-                          "Thick CNC Plates & Molded Panels:\nKeeps a continuous outer skin and >= 1.5mm pocket floor to preserve out-of-plane bending & torsion stiffness (I ~ h^3).")) {
+                          tr("Mode 2: 2.5D Pocketing & Ribs"), nullptr,
+                          tr("Thick CNC Plates & Molded Panels:\nKeeps a continuous outer skin and >= 1.5mm pocket floor to preserve out-of-plane bending & torsion stiffness (I ~ h^3)."))) {
         setup.config.mfgMode = ManufacturingMode::Pocket25D;
         if (setup.config.method == OptMethod::Simp && setup.config.autoSimpEnabled) {
             SimpOptimizer::rebuildAutoBoundaryConditions(*activeRec->boardInfo, setup);
         }
     }
     {
-        auto mfgName = [](int v) -> const char* { return (v == 1) ? "Mode 2: 2.5D" : "Mode 1: 2D"; };
+        auto mfgName = [](int v) -> const char* { return (v == 1) ? tr("Mode 2: 2.5D") : tr("Mode 1: 2D"); };
         auto it = userNumDefaults_.find("mfgMode");
         bool hasU = (it != userNumDefaults_.end());
         const char* uTxt = hasU ? mfgName(static_cast<int>(std::lround(it->second))) : nullptr;
         const char* sTxt = mfgName(static_cast<int>(headerSysCfg.mfgMode));
-        auto act = ui::paramDefaultMenu("mfgMode", "Manufacturing Mode", hasU, uTxt, sTxt, false);
+        auto act = ui::paramDefaultMenu("mfgMode", tr("Manufacturing Mode"), hasU, uTxt, sTxt, false);
         if (act == ui::ParamDefaultAction::SaveAsUserDefault) {
             userNumDefaults_["mfgMode"] = static_cast<double>(setup.config.mfgMode);
             persistUserDefaults();
@@ -954,13 +994,13 @@ void BoardOptView::render(LoadedSession& session, std::string& statusOut, bool& 
     ui::ribbonSeparator(hdrBtnH);
 
     // Compact icon + short name Layout buttons
-    const char* layoutShort[] = {"Truss", "Isogrid", "SIMP"};
-    const char* layoutFull[]  = {"Hole-to-Hole Truss", "Isogrid Lattice (60 deg)", "SIMP FEA (Auto / Load-Driven)"};
+    const char* layoutShort[] = {tr("Truss"), tr("Isogrid"), tr("SIMP")};
+    const char* layoutFull[]  = {tr("Hole-to-Hole Truss"), tr("Isogrid Lattice (60 deg)"), tr("SIMP FEA (Auto / Load-Driven)")};
     const ui::IconId layoutIcons[] = {ui::IconId::LayoutTruss, ui::IconId::LayoutIsogrid, ui::IconId::LayoutSimp};
     const char* layoutTips[] = {
-        "Generates clean triangulated trusses directly between detected mounting holes, preserving edge rims and endmill fillet radii.",
-        "Generates a uniform 60-degree aerospace isogrid pocket pattern clipped cleanly inside the board and hole keep-in zones.",
-        "Finite-element compliance minimization. Supports 1-Click Auto-SIMP role detection plus full custom support/load control."
+        tr("Generates clean triangulated trusses directly between detected mounting holes, preserving edge rims and endmill fillet radii."),
+        tr("Generates a uniform 60-degree aerospace isogrid pocket pattern clipped cleanly inside the board and hole keep-in zones."),
+        tr("Finite-element compliance minimization. Supports 1-Click Auto-SIMP role detection plus full custom support/load control.")
     };
     for (int i = 0; i < 3; ++i) {
         float w = labeledIconBtnWidth(layoutShort[i]) + ((i == 2) ? kebabSpanW : 0.0f);
@@ -993,13 +1033,13 @@ void BoardOptView::render(LoadedSession& session, std::string& statusOut, bool& 
     }
     {
         auto methName = [](int v) -> const char* {
-            return (v == 1) ? "Isogrid" : (v == 2) ? "SIMP FEA" : "Truss";
+            return (v == 1) ? tr("Isogrid") : (v == 2) ? tr("SIMP") : tr("Truss");
         };
         auto it = userNumDefaults_.find("method");
         bool hasU = (it != userNumDefaults_.end());
         const char* uTxt = hasU ? methName(static_cast<int>(std::lround(it->second))) : nullptr;
         const char* sTxt = methName(static_cast<int>(headerSysCfg.method));
-        auto act = ui::paramDefaultMenu("method", "Layout Algorithm", hasU, uTxt, sTxt, false);
+        auto act = ui::paramDefaultMenu("method", tr("Layout Algorithm"), hasU, uTxt, sTxt, false);
         auto applyMeth = [&](OptMethod m) {
             setup.config.method = m;
             if (m == OptMethod::Simp) {
@@ -1031,8 +1071,8 @@ void BoardOptView::render(LoadedSession& session, std::string& statusOut, bool& 
 
     placeWrap(hdrBtnH, 6.0f * uiScale_);
     if (ui::iconButton(ui::IconId::DemoPlay, "##quick_demo", hdrBtnH,
-                       "Interactive Quick Demo", nullptr,
-                       "Play a built-in animated 4-chapter walkthrough showing Mode 1/2, Auto-SIMP/Truss, pocket editing, and export.",
+                       tr("Interactive Quick Demo"), nullptr,
+                       tr("Play a built-in animated 4-chapter walkthrough showing Mode 1/2, Auto-SIMP/Truss, pocket editing, and export."),
                        false)) {
         openDemoModal_ = true;
         demoClock_ = 0.0f;
@@ -1076,13 +1116,13 @@ void BoardOptView::render(LoadedSession& session, std::string& statusOut, bool& 
         ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.35f, 1.0f), "%s", progTxt);
     }
     if (ImGui::IsItemHovered()) {
-        char pTip[160];
+        char pTip[256];
         if (allTargetsDone) {
-            std::snprintf(pTip, sizeof(pTip), "All %d / %d target boards are DONE and ready for Step 4 Export.", doneTargets, targetCount);
+            std::snprintf(pTip, sizeof(pTip), tr("All %d / %d target boards are DONE and ready for Step 4 Export."), doneTargets, targetCount);
         } else {
-            std::snprintf(pTip, sizeof(pTip), "%d of %d target boards optimized.", doneTargets, targetCount);
+            std::snprintf(pTip, sizeof(pTip), tr("%d of %d target boards optimized."), doneTargets, targetCount);
         }
-        ui::showRichTooltip("Optimization Progress", nullptr, pTip);
+        ui::showRichTooltip(tr("Optimization Progress"), nullptr, pTip);
     }
     curRightX = rowStartX + ImGui::CalcTextSize(progTxt).x;
 
@@ -1121,9 +1161,10 @@ void BoardOptView::render(LoadedSession& session, std::string& statusOut, bool& 
     }
 
     if (firstPending && !busy) {
-        placeWrap(btnWidth("Next ->"), 6.0f * uiScale_);
+        const std::string nextLbl = std::string(tr("Next ->")) + "##btoNext";
+        placeWrap(btnWidth(tr("Next ->")), 6.0f * uiScale_);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.52f, 0.30f, 1.0f));
-        if (ImGui::SmallButton("Next ->")) {
+        if (ImGui::SmallButton(nextLbl.c_str())) {
             selectBoard(firstPending->id, session);
             activeRec = firstPending;
             ensureBoardSetup(*activeRec);
@@ -1133,7 +1174,7 @@ void BoardOptView::render(LoadedSession& session, std::string& statusOut, bool& 
             char nTip[96];
             std::snprintf(nTip, sizeof(nTip), "Jump to next pending target: #%d %s",
                           firstPending->id, firstPending->name.c_str());
-            ui::showRichTooltip("Next Pending Board", nullptr, nTip);
+            ui::showRichTooltip(tr("Next Pending Board"), nullptr, nTip);
         }
     }
 
@@ -1143,17 +1184,17 @@ void BoardOptView::render(LoadedSession& session, std::string& statusOut, bool& 
     // Compact Auto-Sync icon toggle + ⋮ menu + short match tag + Sync icon button
     placeWrap(hdrBtnH + kebabSpanW, 6.0f * uiScale_);
     if (ui::iconButton(ui::IconId::AutoSync, "##auto_sync_btn", hdrBtnH,
-                       autoApplyToSimilarBoards_ ? "Auto-Apply Same/Mirror: ON" : "Auto-Apply Same/Mirror: OFF",
+                       autoApplyToSimilarBoards_ ? tr("Auto-Apply Same/Mirror: ON") : tr("Auto-Apply Same/Mirror: OFF"),
                        nullptr,
-                       "Automatically map and apply cutout layouts & edits onto identical or mirror-symmetric boards.",
+                       tr("Automatically map and apply cutout layouts & edits onto identical or mirror-symmetric boards."),
                        autoApplyToSimilarBoards_, ImVec4(0.16f, 0.50f, 0.86f, 1.0f))) {
         autoApplyToSimilarBoards_ = !autoApplyToSimilarBoards_;
     }
     {
         auto it = userNumDefaults_.find("autoApplyToSimilarBoards");
         bool hasU = (it != userNumDefaults_.end());
-        const char* uTxt = hasU ? ((it->second != 0.0) ? "ON" : "OFF") : nullptr;
-        auto act = ui::paramDefaultMenu("autoApplyToSimilarBoards", "Auto-apply Same/Symmetric Boards", hasU, uTxt, "ON", false);
+        const char* uTxt = hasU ? ((it->second != 0.0) ? tr("ON") : tr("OFF")) : nullptr;
+        auto act = ui::paramDefaultMenu("autoApplyToSimilarBoards", tr("Auto-apply Same/Symmetric Boards"), hasU, uTxt, tr("ON"), false);
         if (act == ui::ParamDefaultAction::SaveAsUserDefault) {
             userNumDefaults_["autoApplyToSimilarBoards"] = autoApplyToSimilarBoards_ ? 1.0 : 0.0;
             persistUserDefaults();
@@ -1182,13 +1223,13 @@ void BoardOptView::render(LoadedSession& session, std::string& statusOut, bool& 
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "%s", shortTag.c_str());
         if (ImGui::IsItemHovered()) {
-            ui::showRichTooltip("Detected Identical / Mirror Siblings", nullptr, fullTip.c_str());
+            ui::showRichTooltip(tr("Detected Identical / Mirror Siblings"), nullptr, fullTip.c_str());
         }
         if (activeRec->optResult.has_value() && activeRec->optResult->valid && !busy) {
             placeWrap(hdrBtnH, 4.0f * uiScale_);
             if (ui::iconButton(ui::IconId::SyncNow, "##sync_now_btn", hdrBtnH,
-                               "Sync Now", nullptr,
-                               "Immediately copy and map this board's cutout layout to all matching siblings.",
+                               tr("Sync Now"), nullptr,
+                               tr("Immediately copy and map this board's cutout layout to all matching siblings."),
                                false)) {
                 std::vector<int> syncedIds;
                 syncToSimilarBoards(session, *activeRec, syncedIds);
@@ -1282,52 +1323,52 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
 
     toolButton(ui::IconId::ToolInspect, "##tl_inspect", CanvasTool::Inspect,
                ImVec4(0.18f, 0.50f, 0.85f, 1.0f),
-               "Inspect Tool",
-               "Hover over holes, pockets, or symmetry edges to view dimensions and boundary conditions.");
+               tr("Inspect Tool"),
+               tr("Hover over holes, pockets, or symmetry edges to view dimensions and boundary conditions."));
     if (isTruss || isIsogrid) {
         toolButton(ui::IconId::ToolCombinePockets, "##tl_combine", CanvasTool::CombinePockets,
                    ImVec4(0.16f, 0.65f, 0.36f, 1.0f),
-                   "Combine Adjacent Pockets",
-                   "Click Pocket A, then click an adjacent green-highlighted Pocket B to merge them into a larger cutout.");
+                   tr("Combine Adjacent Pockets"),
+                   tr("Click Pocket A, then click an adjacent green-highlighted Pocket B to merge them into a larger cutout."));
     }
     toolButton(ui::IconId::ToolSymmetry, "##tl_sym", CanvasTool::DrawSymmetry,
                ImVec4(0.82f, 0.22f, 0.24f, 1.0f),
-               "Set Symmetry Axis",
-               "Click two points or holes on the canvas to define a custom mirror symmetry axis for pockets & FEA.");
+               tr("Set Symmetry Axis"),
+               tr("Click two points or holes on the canvas to define a custom mirror symmetry axis for pockets & FEA."));
     if (isSimp) {
         if (setup.config.autoSimpEnabled) {
             toolButton(ui::IconId::ToolTagRole, "##tl_tagrole", CanvasTool::TagHoleRole,
                        ImVec4(0.22f, 0.68f, 0.45f, 1.0f),
-                       "Tag Hole Role (Auto-SIMP)",
-                       "Click a hole or hole group to cycle its mechanical role: Fixed Support -> Applied Load -> Free.");
+                       tr("Tag Hole Role (Auto-SIMP)"),
+                       tr("Click a hole or hole group to cycle its mechanical role: Fixed Support -> Applied Load -> Free."));
         }
         if (!setup.config.autoSimpEnabled || showAdvancedSimp_) {
             toolButton(ui::IconId::ToolSupport, "##tl_sup", CanvasTool::AddSupport,
                        ImVec4(0.18f, 0.66f, 0.34f, 1.0f),
-                       "Add Fixed Support",
-                       "Click a mounting hole to restrain displacement (zero DOF) at that boundary for SIMP FEA.");
+                       tr("Add Fixed Support"),
+                       tr("Click a mounting hole to restrain displacement (zero DOF) at that boundary for SIMP FEA."));
             toolButton(ui::IconId::ToolLoad, "##tl_load", CanvasTool::AddLoad,
                        ImVec4(0.82f, 0.24f, 0.24f, 1.0f),
-                       "Add Applied Force Load",
-                       "Click a hole or board point to apply the active (Fx, Fy, Fz) force vector for SIMP FEA.");
+                       tr("Add Applied Force Load"),
+                       tr("Click a hole or board point to apply the active (Fx, Fy, Fz) force vector for SIMP FEA."));
         }
     }
     toolButton(ui::IconId::ToolToggleCutout, "##tl_toggle", CanvasTool::ToggleCutout,
                ImVec4(0.82f, 0.48f, 0.14f, 1.0f),
-               "Cancel / Restore Cutout Pocket",
-               "Click any generated pocket to keep that region solid (cancel removal) or restore it as a cutout.");
+               tr("Cancel / Restore Cutout Pocket"),
+               tr("Click any generated pocket to keep that region solid (cancel removal) or restore it as a cutout."));
     toolButton(ui::IconId::ToolKeepIn, "##tl_keepin", CanvasTool::AddKeepIn,
                ImVec4(0.18f, 0.50f, 0.85f, 1.0f),
-               "Add Keep-In Zone",
-               "Click a canvas location to lock a solid circular keep-in boss that optimization cannot cut away.");
+               tr("Add Keep-In Zone"),
+               tr("Click a canvas location to lock a solid circular keep-in boss that optimization cannot cut away."));
     toolButton(ui::IconId::ToolVoid, "##tl_void", CanvasTool::AddVoid,
                ImVec4(0.75f, 0.22f, 0.26f, 1.0f),
-               "Add Void Zone",
-               "Click a canvas location to force a circular empty cutout zone inside the optimized board.");
+               tr("Add Void Zone"),
+               tr("Click a canvas location to force a circular empty cutout zone inside the optimized board."));
     toolButton(ui::IconId::ToolEraser, "##tl_eraser", CanvasTool::Erase,
                ImVec4(0.84f, 0.28f, 0.34f, 1.0f),
-               "Eraser (Click Item to Delete)",
-               "Click any green Keep-In pad, red Void circle, manual support/load, or custom symmetry line on the canvas to remove it.");
+               tr("Eraser (Click Item to Delete)"),
+               tr("Click any green Keep-In pad, red Void circle, manual support/load, or custom symmetry line on the canvas to remove it."));
 
     placeToolWrap(7.0f, 4.0f * uiScale_);
     ui::ribbonSeparator(tBtnPx);
@@ -1345,8 +1386,8 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
     placeToolWrap(tBtnPx, 4.0f * uiScale_);
     ImGui::BeginDisabled(busy || !hasUndo);
     if (ui::iconButton(ui::IconId::Undo, "##tl_undo", tBtnPx,
-                       "Undo Last Edit", "Ctrl+Z",
-                       "Step back the previous canvas or pocket edit on this board.")) {
+                       tr("Undo Last Edit"), "Ctrl+Z",
+                       tr("Step back the previous canvas or pocket edit on this board."))) {
         undoLastEdit(session, rec, statusOut, statusIsErrorOut);
     }
     ImGui::EndDisabled();
@@ -1356,12 +1397,12 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
     placeToolWrap(tBtnPx, 4.0f * uiScale_);
     ImGui::BeginDisabled(busy || !hasAnyEdits);
     if (ui::iconButton(ui::IconId::ClearEdits, "##tl_clearedits", tBtnPx,
-                       "Clear Canvas Edits", nullptr,
-                       "Remove void/keep-in circles or custom symmetry line on this board.")) {
+                       tr("Clear Canvas Edits"), nullptr,
+                       tr("Remove void/keep-in circles or custom symmetry line on this board."))) {
         ImGui::OpenPopup("##ClearEditsPopup");
     }
     if (ImGui::BeginPopup("##ClearEditsPopup")) {
-        if (ImGui::MenuItem("Clear All Canvas Edits")) {
+        if (ImGui::MenuItem((std::string(tr("Clear All Canvas Edits")) + "###clrAllCvs").c_str())) {
             pushUndoSnapshot(rec);
             setup.customRibs.clear();
             setup.customRegions.clear();
@@ -1378,15 +1419,15 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
             statusIsErrorOut = false;
         }
         ImGui::Separator();
-        char padLbl[48];
-        std::snprintf(padLbl, sizeof(padLbl), "Clear Keep-In / Void Circles (%zu)", setup.customRegions.size());
-        if (ImGui::MenuItem(padLbl, nullptr, false, !setup.customRegions.empty())) {
+        char padLbl[128];
+        std::snprintf(padLbl, sizeof(padLbl), tr("Clear Keep-In / Void Circles (%zu)"), setup.customRegions.size());
+        if (ImGui::MenuItem((std::string(padLbl) + "###clrPads").c_str(), nullptr, false, !setup.customRegions.empty())) {
             pushUndoSnapshot(rec);
             setup.customRegions.clear();
             statusOut = "Cleared Keep-In / Void circles.";
             statusIsErrorOut = false;
         }
-        if (ImGui::MenuItem("Reset Custom Symmetry Line", nullptr, false, setup.config.useCustomSymmetry)) {
+        if (ImGui::MenuItem((std::string(tr("Reset Custom Symmetry Line")) + "###clrSym").c_str(), nullptr, false, setup.config.useCustomSymmetry)) {
             pushUndoSnapshot(rec);
             setup.config.customSymmetryAxis = TrussOptimizer::detectSymmetryAxis(board);
             setup.config.useCustomSymmetry = false;
@@ -1395,7 +1436,7 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
             statusIsErrorOut = false;
         }
         if (!setup.config.autoSimpEnabled && (!setup.supports.empty() || !setup.loads.empty())) {
-            if (ImGui::MenuItem("Clear Manual Supports & Loads")) {
+            if (ImGui::MenuItem((std::string(tr("Clear Manual Supports & Loads")) + "###clrBc").c_str())) {
                 pushUndoSnapshot(rec);
                 setup.supports.clear();
                 setup.loads.clear();
@@ -1409,23 +1450,23 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
 
     placeToolWrap(tBtnPx, 4.0f * uiScale_);
     if (ui::iconButton(ui::IconId::FitView, "##tl_fit", tBtnPx,
-                       "Fit Board to Canvas", nullptr,
-                       "Reset pan and zoom so the entire 2D board profile fits comfortably in the canvas.")) {
+                       tr("Fit Board to Canvas"), nullptr,
+                       tr("Reset pan and zoom so the entire 2D board profile fits comfortably in the canvas."))) {
         fitCanvasToBoard(board);
     }
 
-    const char* activeToolLabel = "Tool: Inspect";
+    const char* activeToolLabel = tr("Tool: Inspect");
     switch (tool_) {
-        case CanvasTool::Inspect:        activeToolLabel = "Tool: Inspect"; break;
-        case CanvasTool::AddSupport:     activeToolLabel = "Tool: Add Support"; break;
-        case CanvasTool::AddLoad:        activeToolLabel = "Tool: Add Load"; break;
-        case CanvasTool::AddKeepIn:      activeToolLabel = "Tool: Keep-In"; break;
-        case CanvasTool::AddVoid:        activeToolLabel = "Tool: Void"; break;
-        case CanvasTool::ToggleCutout:   activeToolLabel = "Tool: Toggle Cutout"; break;
-        case CanvasTool::CombinePockets: activeToolLabel = "Tool: Combine Pockets"; break;
-        case CanvasTool::DrawSymmetry:   activeToolLabel = "Tool: Symmetry Line"; break;
-        case CanvasTool::TagHoleRole:    activeToolLabel = "Tool: Tag Hole Role"; break;
-        case CanvasTool::Erase:          activeToolLabel = "Tool: Eraser"; break;
+        case CanvasTool::Inspect:        activeToolLabel = tr("Tool: Inspect"); break;
+        case CanvasTool::AddSupport:     activeToolLabel = tr("Tool: Add Support"); break;
+        case CanvasTool::AddLoad:        activeToolLabel = tr("Tool: Add Load"); break;
+        case CanvasTool::AddKeepIn:      activeToolLabel = tr("Tool: Keep-In"); break;
+        case CanvasTool::AddVoid:        activeToolLabel = tr("Tool: Void"); break;
+        case CanvasTool::ToggleCutout:   activeToolLabel = tr("Tool: Toggle Cutout"); break;
+        case CanvasTool::CombinePockets: activeToolLabel = tr("Tool: Combine Pockets"); break;
+        case CanvasTool::DrawSymmetry:   activeToolLabel = tr("Tool: Symmetry Line"); break;
+        case CanvasTool::TagHoleRole:    activeToolLabel = tr("Tool: Tag Hole Role"); break;
+        case CanvasTool::Erase:          activeToolLabel = tr("Tool: Eraser"); break;
     }
     placeToolWrap(ImGui::CalcTextSize(activeToolLabel).x + 6.0f, 8.0f * uiScale_);
     ImGui::AlignTextToFramePadding();
@@ -1434,7 +1475,7 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
     // Display toggles row
     bool firstToggle = true;
     if (isSimp) {
-        const char* modeNames[] = {"Density", "Stress (MPa)", "Disp (mm)"};
+        const char* modeNames[] = {tr("Density"), tr("Stress (MPa)"), tr("Disp (mm)")};
         ImGui::SetNextItemWidth(120.0f * fs);
         int mIdx = static_cast<int>(overlayMode_);
         if (ImGui::Combo("##ovMode", &mIdx, modeNames, 3)) {
@@ -1442,18 +1483,23 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
         }
         firstToggle = false;
     }
-    if (!firstToggle) placeWrap(checkW("Cutouts"));
-    ImGui::Checkbox("Cutouts", &showCutouts_);
+    const std::string lblCutouts  = std::string(tr("Cutouts")) + "###ovCutouts";
+    const std::string lblSkeleton = std::string(tr("Skeleton")) + "###ovSkeleton";
+    const std::string lblSymmetry = std::string(tr("Symmetry")) + "###ovSymmetry";
+    const std::string lblKeepIn   = std::string(tr("Keep-In")) + "###ovKeepIn";
+    const std::string lblLabels   = std::string(tr("Labels")) + "###ovLabels";
+    if (!firstToggle) placeWrap(checkW(lblCutouts.c_str()));
+    ImGui::Checkbox(lblCutouts.c_str(), &showCutouts_);
     if (!isSimp) {
-        placeWrap(checkW("Skeleton"));
-        ImGui::Checkbox("Skeleton", &showTrussLines_);
+        placeWrap(checkW(lblSkeleton.c_str()));
+        ImGui::Checkbox(lblSkeleton.c_str(), &showTrussLines_);
     }
-    placeWrap(checkW("Symmetry"));
-    ImGui::Checkbox("Symmetry", &showSymmetryLine_);
-    placeWrap(checkW("Keep-In"));
-    ImGui::Checkbox("Keep-In", &showKeepInRings_);
-    placeWrap(checkW("Labels"));
-    ImGui::Checkbox("Labels", &showHoleLabels_);
+    placeWrap(checkW(lblSymmetry.c_str()));
+    ImGui::Checkbox(lblSymmetry.c_str(), &showSymmetryLine_);
+    placeWrap(checkW(lblKeepIn.c_str()));
+    ImGui::Checkbox(lblKeepIn.c_str(), &showKeepInRings_);
+    placeWrap(checkW(lblLabels.c_str()));
+    ImGui::Checkbox(lblLabels.c_str(), &showHoleLabels_);
 
     // Canvas Area
     ImVec2 cPos = ImGui::GetCursorScreenPos();
@@ -1693,9 +1739,18 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
                 flag = flag ? 0 : 1;
                 if (setup.config.enforceSymmetry && setup.config.mirrorPocketEdits &&
                     static_cast<size_t>(hoveredCutoutIdx) < res.pocketCells.size()) {
-                    int twin = res.pocketCells[static_cast<size_t>(hoveredCutoutIdx)].mirrorTwinIdx;
-                    if (twin >= 0 && static_cast<size_t>(twin) < res.cutoutEnabled.size()) {
-                        res.cutoutEnabled[static_cast<size_t>(twin)] = flag;
+                    int grpId = res.pocketCells[static_cast<size_t>(hoveredCutoutIdx)].symGroupId;
+                    if (grpId >= 0) {
+                        for (size_t idx = 0; idx < res.pocketCells.size() && idx < res.cutoutEnabled.size(); ++idx) {
+                            if (res.pocketCells[idx].symGroupId == grpId) {
+                                res.cutoutEnabled[idx] = flag;
+                            }
+                        }
+                    } else {
+                        int twin = res.pocketCells[static_cast<size_t>(hoveredCutoutIdx)].mirrorTwinIdx;
+                        if (twin >= 0 && static_cast<size_t>(twin) < res.cutoutEnabled.size()) {
+                            res.cutoutEnabled[static_cast<size_t>(twin)] = flag;
+                        }
                     }
                 }
                 TrussOptimizer::reverifyActiveCutouts(board, setup, res);
@@ -1922,7 +1977,7 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
         }
     }
 
-    // Symmetry Line overlay
+    // Symmetry Line(s) overlay (1 mirror line or N radial rotational symmetry lines)
     if (showSymmetryLine_) {
         SymmetryAxis2D sym = (setup.config.useCustomSymmetry && setup.config.customSymmetryAxis.valid)
                                  ? setup.config.customSymmetryAxis
@@ -1931,12 +1986,28 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
                                         : setup.config.customSymmetryAxis);
         if (sym.valid) {
             double halfSpan = std::max(board.widthMm, board.heightMm) * 0.85 + 20.0;
-            Vec2 p1{sym.origin.x - halfSpan * sym.dir.x, sym.origin.y - halfSpan * sym.dir.y};
-            Vec2 p2{sym.origin.x + halfSpan * sym.dir.x, sym.origin.y + halfSpan * sym.dir.y};
             ImU32 sCol = hoveredEraseSym ? IM_COL32(255, 235, 60, 255)
                                          : (setup.config.enforceSymmetry ? IM_COL32(255, 75, 75, 230) : IM_COL32(255, 75, 75, 95));
-            drawDashedLine(dl, worldToScreen(p1.x, p1.y), worldToScreen(p2.x, p2.y), sCol,
-                           hoveredEraseSym ? 3.5f : 2.0f, 12.0f, 6.0f);
+            float sThick = hoveredEraseSym ? 3.5f : 2.0f;
+            if (setup.config.enforceSymmetry && setup.config.useRotationalSymmetry && setup.config.rotationalSymmetryLines >= 2) {
+                constexpr double kPiSym = 3.14159265358979323846;
+                int rotN = std::clamp(setup.config.rotationalSymmetryLines, 2, 12);
+                double baseAng = std::atan2(sym.dir.y, sym.dir.x) + setup.config.rotationalAngleDeg * (kPiSym / 180.0);
+                for (int k = 0; k < rotN; ++k) {
+                    double a = baseAng + (kPiSym * static_cast<double>(k)) / static_cast<double>(rotN);
+                    Vec2 d{std::cos(a), std::sin(a)};
+                    Vec2 p1{sym.origin.x - halfSpan * d.x, sym.origin.y - halfSpan * d.y};
+                    Vec2 p2{sym.origin.x + halfSpan * d.x, sym.origin.y + halfSpan * d.y};
+                    drawDashedLine(dl, worldToScreen(p1.x, p1.y), worldToScreen(p2.x, p2.y),
+                                   sCol, sThick, 12.0f, 6.0f);
+                }
+                dl->AddCircleFilled(worldToScreen(sym.origin.x, sym.origin.y), 4.0f * uiScale_, sCol);
+            } else {
+                Vec2 p1{sym.origin.x - halfSpan * sym.dir.x, sym.origin.y - halfSpan * sym.dir.y};
+                Vec2 p2{sym.origin.x + halfSpan * sym.dir.x, sym.origin.y + halfSpan * sym.dir.y};
+                drawDashedLine(dl, worldToScreen(p1.x, p1.y), worldToScreen(p2.x, p2.y),
+                               sCol, sThick, 12.0f, 6.0f);
+            }
         }
     }
     if (tool_ == CanvasTool::DrawSymmetry && hasPendingSymStart_ && hasHoverWorld) {
@@ -2075,7 +2146,7 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
 
     // Top-left Mode Badge inside Canvas
     {
-        char badge[128];
+        char badge[256];
         ImU32 bgCol = IM_COL32(18, 34, 52, 210);
         ImU32 txCol = IM_COL32(105, 210, 255, 255);
         if (setup.config.mfgMode == ManufacturingMode::Pocket25D) {
@@ -2083,13 +2154,13 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
                                ? std::max(0.0, 0.5 * (board.thicknessMm - setup.config.pocketFloorMm))
                                : std::max(0.0, board.thicknessMm - setup.config.pocketFloorMm);
             std::snprintf(badge, sizeof(badge),
-                          "MODE 2: 2.5D %s | Floor %.2fmm | Pocket Depth %.2fmm",
-                          (setup.config.pocketSides == PocketSideMode::DoubleSided) ? "Double-Sided" : "Single-Sided",
+                          tr("MODE 2: 2.5D %s | Floor %.2fmm | Pocket Depth %.2fmm"),
+                          (setup.config.pocketSides == PocketSideMode::DoubleSided) ? tr("Double-Sided") : tr("Single-Sided"),
                           setup.config.pocketFloorMm, depth);
             bgCol = IM_COL32(45, 34, 18, 215);
             txCol = IM_COL32(255, 195, 75, 255);
         } else {
-            std::snprintf(badge, sizeof(badge), "MODE 1: 2D In-Plane Through-Cut (t=%.2fmm)", board.thicknessMm);
+            std::snprintf(badge, sizeof(badge), tr("MODE 1: 2D In-Plane Through-Cut (t=%.2fmm)"), board.thicknessMm);
         }
         const float padX = 8.0f * uiScale_;
         const float padY = 4.0f * uiScale_;
@@ -2103,14 +2174,14 @@ void BoardOptView::renderLeftCanvas(LoadedSession& session, BodyRecord& rec, std
     }
 
     // Bottom hint bar inside canvas
-    const char* hint = "Right-drag: Pan | Scroll: Zoom";
-    if (tool_ == CanvasTool::ToggleCutout)        hint = "Toggle Cutout: Click any pocket to cancel (keep solid) or restore it";
-    else if (tool_ == CanvasTool::CombinePockets) hint = "Combine Pockets: Click Pocket A, then an adjacent GREEN Pocket B to merge";
-    else if (tool_ == CanvasTool::DrawSymmetry)   hint = "Symmetry Line: Click 2 points/holes to set a custom symmetry axis";
-    else if (tool_ == CanvasTool::AddSupport)     hint = "Add Support: Click bolt holes to fix boundary nodes for FEA";
-    else if (tool_ == CanvasTool::AddLoad)        hint = "Add Load: Click hole/point to apply (Fx, Fy, Fz) force for FEA";
-    else if (tool_ == CanvasTool::TagHoleRole)    hint = "Tag Hole Role: Click a hole/group to cycle Fixed (Green) -> Load (Red) -> Free";
-    else if (tool_ == CanvasTool::Erase)          hint = "Eraser: Click any void/keep-in circle, support/load, or custom symmetry line to delete (Ctrl+Z to undo)";
+    const char* hint = tr("Right-drag: Pan | Scroll: Zoom");
+    if (tool_ == CanvasTool::ToggleCutout)        hint = tr("Toggle Cutout: Click any pocket to cancel (keep solid) or restore it");
+    else if (tool_ == CanvasTool::CombinePockets) hint = tr("Combine Pockets: Click Pocket A, then an adjacent GREEN Pocket B to merge");
+    else if (tool_ == CanvasTool::DrawSymmetry)   hint = tr("Symmetry Line: Click 2 points/holes to set a custom symmetry axis");
+    else if (tool_ == CanvasTool::AddSupport)     hint = tr("Add Support: Click bolt holes to fix boundary nodes for FEA");
+    else if (tool_ == CanvasTool::AddLoad)        hint = tr("Add Load: Click hole/point to apply (Fx, Fy, Fz) force for FEA");
+    else if (tool_ == CanvasTool::TagHoleRole)    hint = tr("Tag Hole Role: Click a hole/group to cycle Fixed (Green) -> Load (Red) -> Free");
+    else if (tool_ == CanvasTool::Erase)          hint = tr("Eraser: Click any void/keep-in circle, support/load, or custom symmetry line to delete (Ctrl+Z to undo)");
     {
         const float lineH = ImGui::GetTextLineHeight();
         const float padX = 6.0f * uiScale_;
@@ -2172,8 +2243,8 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                                bool& val, bool sysVal, bool& rebuildFlag) {
         auto it = userNumDefaults_.find(key);
         bool hasU = (it != userNumDefaults_.end());
-        const char* uTxt = hasU ? ((it->second != 0.0) ? "ON" : "OFF") : nullptr;
-        const char* sTxt = sysVal ? "ON" : "OFF";
+        const char* uTxt = hasU ? ((it->second != 0.0) ? tr("ON") : tr("OFF")) : nullptr;
+        const char* sTxt = sysVal ? tr("ON") : tr("OFF");
         auto act = ui::paramDefaultMenu(key, dispName, hasU, uTxt, sTxt);
         if (act == ui::ParamDefaultAction::SaveAsUserDefault) {
             userNumDefaults_[key] = val ? 1.0 : 0.0;
@@ -2214,38 +2285,36 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
         }
     };
 
-    ImGui::Checkbox("Advanced", &showAdvancedSettings_);
+    ImGui::Checkbox((std::string(tr("Advanced")) + "###btoAdv").c_str(), &showAdvancedSettings_);
     if (ImGui::IsItemHovered()) {
-        ui::showRichTooltip("Show Advanced Settings", nullptr,
-                            "Simple (Unchecked): Essential controls only.\n"
-                            "Advanced (Checked): Hole keep-in, skin width, pitch, manual FEA, and solver tuning.");
+        ui::showRichTooltip(tr("Show Advanced Settings"), nullptr,
+                            tr("Simple (Unchecked): Essential controls only.\nAdvanced (Checked): Hole keep-in, skin width, pitch, manual FEA, and solver tuning."));
     }
 
     ImGui::SameLine(0.0f, 10.0f * uiScale_);
     ImGui::BeginDisabled(busy);
-    if (ImGui::SmallButton("Defaults")) {
+    if (ImGui::SmallButton((std::string(tr("Defaults")) + "##btoDefs").c_str())) {
         ImGui::OpenPopup("##AllDefaultsPopup");
     }
     if (ImGui::IsItemHovered()) {
-        ui::showRichTooltip("User Default Settings", nullptr,
-                            "Click any 3-dot icon (or right-click a control) to Save/Reset that parameter, "
-                            "or click here to Save/Reset all parameters at once.");
+        ui::showRichTooltip(tr("User Default Settings"), nullptr,
+                            tr("Click any 3-dot icon (or right-click a control) to Save/Reset that parameter, or click here to Save/Reset all parameters at once."));
     }
     if (ImGui::BeginPopup("##AllDefaultsPopup")) {
-        if (ImGui::MenuItem("Save All as User Default")) {
+        if (ImGui::MenuItem((std::string(tr("Save All as User Default")) + "###defSaveAll").c_str())) {
             saveAllAsUserDefaults(setup.config);
             defaultsFeedbackMsg_ = "Saved all defaults.";
             statusOut = defaultsFeedbackMsg_;
             statusIsErrorOut = false;
         }
-        if (ImGui::MenuItem("Reset All to User Default", nullptr, false, hasAnyUserDefaults())) {
+        if (ImGui::MenuItem((std::string(tr("Reset All to User Default")) + "###defResetUser").c_str(), nullptr, false, hasAnyUserDefaults())) {
             applyUserDefaultsToConfig(setup.config, &board);
             if (setup.config.method == OptMethod::Simp && setup.config.autoSimpEnabled) {
                 SimpOptimizer::rebuildAutoBoundaryConditions(board, setup);
             }
             defaultsFeedbackMsg_ = "Applied User Defaults.";
         }
-        if (ImGui::MenuItem("Reset All to System Default")) {
+        if (ImGui::MenuItem((std::string(tr("Reset All to System Default")) + "###defResetSys").c_str())) {
             TopOptConfig curKeep = setup.config;
             setup.config = sysCfg;
             setup.config.useCustomSymmetry = curKeep.useCustomSymmetry;
@@ -2256,7 +2325,7 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
             defaultsFeedbackMsg_ = "Reset to System Defaults.";
         }
         ImGui::Separator();
-        if (ImGui::MenuItem("Clear Saved User Defaults", nullptr, false, hasAnyUserDefaults())) {
+        if (ImGui::MenuItem((std::string(tr("Clear Saved User Defaults")) + "###defClear").c_str(), nullptr, false, hasAnyUserDefaults())) {
             clearUserDefaults();
             defaultsFeedbackMsg_ = "Cleared User Defaults.";
         }
@@ -2269,12 +2338,12 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
     }
     ImGui::Separator();
 
-    // 1. Material & CNC Defaults (Parameters Locked to Standard Engineering Presets)
-    if (ImGui::CollapsingHeader("1. Material", ImGuiTreeNodeFlags_DefaultOpen)) {
+    // 1. Material Preset (Physical constants locked and shown on hover)
+    if (ImGui::CollapsingHeader((std::string(tr("Material")) + "###hdrMaterial").c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
         auto presets = defaultMaterialPresets();
         setup.config.material = resolveLockedMaterialPreset(setup.config.material.name);
         ImGui::BeginDisabled(busy);
-        if (ImGui::BeginCombo("Material", setup.config.material.name.c_str())) {
+        if (ImGui::BeginCombo((std::string(tr("Material")) + "###cmbMaterial").c_str(), setup.config.material.name.c_str())) {
             for (const auto& p : presets) {
                 if (ImGui::Selectable(p.name.c_str(), p.name == setup.config.material.name)) {
                     setup.config.material = p;
@@ -2282,12 +2351,23 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
             }
             ImGui::EndCombo();
         }
+        if (ImGui::IsItemHovered()) {
+            char matTip[192];
+            std::snprintf(matTip, sizeof(matTip),
+                          "E = %.0f MPa  |  Poisson = %.2f\nDensity = %.0f kg/m3  |  Yield = %.0f MPa\n"
+                          "(Locked to verified engineering preset values.)",
+                          setup.config.material.youngsModulusMPa,
+                          setup.config.material.poissonRatio,
+                          setup.config.material.densityKgM3,
+                          setup.config.material.yieldStressMPa);
+            ui::showRichTooltip(setup.config.material.name.c_str(), nullptr, matTip);
+        }
         {
             auto itMat = userStrDefaults_.find("materialName");
             bool hasU = (itMat != userStrDefaults_.end());
             const char* uTxt = hasU ? itMat->second.c_str() : nullptr;
             const char* sTxt = sysCfg.material.name.c_str();
-            auto act = ui::paramDefaultMenu("materialName", "Material Preset", hasU, uTxt, sTxt);
+            auto act = ui::paramDefaultMenu("materialName", tr("Material Preset"), hasU, uTxt, sTxt);
             if (act == ui::ParamDefaultAction::SaveAsUserDefault) {
                 userStrDefaults_["materialName"] = setup.config.material.name;
                 persistUserDefaults();
@@ -2300,18 +2380,7 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                 setup.config.material = sysCfg.material;
             }
         }
-        ImGui::TextDisabled("E: %.0f MPa  |  Poisson: %.2f  (Locked)",
-                            setup.config.material.youngsModulusMPa,
-                            setup.config.material.poissonRatio);
-        ImGui::TextDisabled("Density: %.0f kg/m3  |  Yield: %.0f MPa",
-                            setup.config.material.densityKgM3,
-                            setup.config.material.yieldStressMPa);
-        if (ImGui::IsItemHovered()) {
-            ui::showRichTooltip("Locked Engineering Material Constants", nullptr,
-                                "Material physical constants are locked to verified preset values to prevent "
-                                "accidental edits. Choose a different material from the dropdown above if needed.");
-        }
-        if (ImGui::SmallButton("CNC Defaults")) {
+        if (ImGui::SmallButton((std::string(tr("Apply CNC Defaults")) + "##btoCncDef").c_str())) {
             setup.config.pocketFloorMm = setup.config.material.recMinFloorMm;
             setup.config.holeDiameterMult = setup.config.material.recHoleMult;
             setup.config.useHoleDiameterMult = true;
@@ -2324,35 +2393,35 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
             }
         }
         if (ImGui::IsItemHovered()) {
-            ui::showRichTooltip("Apply Material CNC Defaults", nullptr,
-                                "Set Pocket Floor, Hole Keep-In, and Min Rib Width to recommended defaults for the selected material.");
+            ui::showRichTooltip(tr("Apply Material CNC Defaults"), nullptr,
+                                tr("Set Pocket Floor, Hole Keep-In, and Min Rib Width to recommended defaults for the selected material."));
         }
         if (is25D && !setup.config.material.allow25DPocketing) {
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f),
-                               "Warning: %s is laminated - 2D Cutout is recommended to avoid delamination.",
+                               tr("Warning: %s is laminated - 2D Cutout is recommended to avoid delamination."),
                                setup.config.material.name.c_str());
         }
         ImGui::EndDisabled();
     }
 
     // 2. Manufacturing Rules & Clearances
-    if (ImGui::CollapsingHeader("2. Manufacturing & CNC Rules", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader((std::string(tr("CNC & Thickness")) + "###hdrCnc").c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::BeginDisabled(busy);
         bool autoNeedsRebuild = false;
 
         if (is25D) {
-            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f), "2.5D Pocketing Setup:");
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f), "%s", tr("2.5D Pocketing Setup:"));
             int sIdx = static_cast<int>(setup.config.pocketSides);
-            if (ImGui::RadioButton("Double-Sided (Anti-Warp)", &sIdx, 0)) setup.config.pocketSides = PocketSideMode::DoubleSided;
+            if (ImGui::RadioButton((std::string(tr("Double-Sided (Anti-Warp)")) + "##btoSideDbl").c_str(), &sIdx, 0)) setup.config.pocketSides = PocketSideMode::DoubleSided;
             ImGui::SameLine();
-            if (ImGui::RadioButton("Single-Sided (Flat Back)", &sIdx, 1)) setup.config.pocketSides = PocketSideMode::SingleSided;
+            if (ImGui::RadioButton((std::string(tr("Single-Sided (Flat Back)")) + "##btoSideSgl").c_str(), &sIdx, 1)) setup.config.pocketSides = PocketSideMode::SingleSided;
             {
-                auto sideLabel = [](int v) -> const char* { return (v == 1) ? "Single-Sided" : "Double-Sided"; };
+                auto sideLabel = [](int v) -> const char* { return (v == 1) ? tr("Single-Sided") : tr("Double-Sided"); };
                 auto it = userNumDefaults_.find("pocketSides");
                 bool hasU = (it != userNumDefaults_.end());
                 const char* uTxt = hasU ? sideLabel(static_cast<int>(std::lround(it->second))) : nullptr;
                 const char* sTxt = sideLabel(static_cast<int>(sysCfg.pocketSides));
-                auto act = ui::paramDefaultMenu("pocketSides", "2.5D Pocket Sides", hasU, uTxt, sTxt);
+                auto act = ui::paramDefaultMenu("pocketSides", tr("2.5D Pocketing Setup:"), hasU, uTxt, sTxt);
                 if (act == ui::ParamDefaultAction::SaveAsUserDefault) {
                     userNumDefaults_["pocketSides"] = static_cast<double>(setup.config.pocketSides);
                     persistUserDefaults();
@@ -2367,93 +2436,93 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
             }
 
             float fl = static_cast<float>(setup.config.pocketFloorMm);
-            if (ImGui::InputFloat("Pocket Floor (mm)", &fl, 0.25f, 0.5f, "%.2f")) {
+            if (ImGui::InputFloat((std::string(tr("Pocket Floor (mm)")) + "###inFloor").c_str(), &fl, 0.25f, 0.5f, "%.2f")) {
                 setup.config.pocketFloorMm = std::clamp(static_cast<double>(fl), 0.5, std::max(0.5, board.thicknessMm - 0.5));
             }
             {
                 bool dummyRebuild = false;
-                handleDoubleParam("pocketFloorMm", "Pocket Floor (mm)", setup.config.pocketFloorMm,
+                handleDoubleParam("pocketFloorMm", tr("Pocket Floor (mm)"), setup.config.pocketFloorMm,
                                   sysCfg.pocketFloorMm, "%.2f mm", 0.5, std::max(0.5, board.thicknessMm - 0.5), dummyRebuild);
             }
             if (setup.config.pocketFloorMm < 1.5) {
                 ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
-                                   "Chatter Warning: CNC Al floor should be >= 1.50 mm.");
+                                   "%s", tr("Chatter Warning: CNC Al floor should be >= 1.50 mm."));
             }
             if (board.thicknessMm <= setup.config.pocketFloorMm + 0.4) {
                 ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.32f, 1.0f),
-                                   "Board is too thin (t=%.2fmm) for %.2fmm floor; will cut through.",
+                                   tr("Board is too thin (t=%.2fmm) for %.2fmm floor; will cut through."),
                                    board.thicknessMm, setup.config.pocketFloorMm);
             } else {
                 double depth = (setup.config.pocketSides == PocketSideMode::DoubleSided)
                                    ? 0.5 * (board.thicknessMm - setup.config.pocketFloorMm)
                                    : (board.thicknessMm - setup.config.pocketFloorMm);
-                ImGui::Text("  Pocket Depth: %.2f mm (%s)",
-                            depth, (setup.config.pocketSides == PocketSideMode::DoubleSided) ? "per side" : "top side");
+                ImGui::Text(tr("  Pocket Depth: %.2f mm (%s)"),
+                            depth, (setup.config.pocketSides == PocketSideMode::DoubleSided) ? tr("per side") : tr("top side"));
             }
             ImGui::Separator();
         }
 
         if (showAdvancedSettings_) {
             // Hole Keep-In Rule (1.5x-2.0x D vs Fixed mm)
-            if (ImGui::Checkbox("Freeze Hole Keep-In (1.5x-2.0x D)", &setup.config.useHoleDiameterMult)) {
+            if (ImGui::Checkbox((std::string(tr("Freeze Hole Keep-In (1.5x-2.0x D)")) + "###chkHoleMult").c_str(), &setup.config.useHoleDiameterMult)) {
                 autoNeedsRebuild = true;
             }
-            handleBoolParam("useHoleDiameterMult", "Freeze Hole Keep-In",
+            handleBoolParam("useHoleDiameterMult", tr("Freeze Hole Keep-In"),
                             setup.config.useHoleDiameterMult, sysCfg.useHoleDiameterMult, autoNeedsRebuild);
             if (setup.config.useHoleDiameterMult) {
                 float mult = static_cast<float>(setup.config.holeDiameterMult);
-                if (ImGui::SliderFloat("Hole Keep-In Mult", &mult, 1.40f, 2.20f, "%.2fx Dia")) {
+                if (ImGui::SliderFloat((std::string(tr("Hole Keep-In Mult")) + "###slHoleMult").c_str(), &mult, 1.40f, 2.20f, "%.2fx Dia")) {
                     setup.config.holeDiameterMult = mult;
                     autoNeedsRebuild = true;
                 }
-                handleDoubleParam("holeDiameterMult", "Hole Keep-In Mult", setup.config.holeDiameterMult,
+                handleDoubleParam("holeDiameterMult", tr("Hole Keep-In Mult"), setup.config.holeDiameterMult,
                                   sysCfg.holeDiameterMult, "%.2fx", 1.40, 2.20, autoNeedsRebuild);
             } else {
                 float hMarg = static_cast<float>(setup.config.holeMarginMm);
-                if (ImGui::InputFloat("Hole Boundary Dist (mm)", &hMarg, 0.5f, 1.0f, "%.2f")) {
+                if (ImGui::InputFloat((std::string(tr("Hole Boundary Dist (mm)")) + "###inHoleDist").c_str(), &hMarg, 0.5f, 1.0f, "%.2f")) {
                     setup.config.holeMarginMm = std::clamp(static_cast<double>(hMarg), 0.5, 25.0);
                     autoNeedsRebuild = true;
                 }
-                handleDoubleParam("holeMarginMm", "Hole Boundary Dist (mm)", setup.config.holeMarginMm,
+                handleDoubleParam("holeMarginMm", tr("Hole Boundary Dist (mm)"), setup.config.holeMarginMm,
                                   sysCfg.holeMarginMm, "%.2f mm", 0.5, 25.0, autoNeedsRebuild);
             }
 
             float rim = static_cast<float>(setup.config.edgeKeepInMm);
-            if (ImGui::InputFloat("Outer Skin Width (mm)", &rim, 0.5f, 1.0f, "%.2f")) {
+            if (ImGui::InputFloat((std::string(tr("Outer Skin Width (mm)")) + "###inEdgeSkin").c_str(), &rim, 0.5f, 1.0f, "%.2f")) {
                 setup.config.edgeKeepInMm = std::clamp(static_cast<double>(rim), 0.0, 30.0);
             }
             {
                 bool dummyRebuild = false;
-                handleDoubleParam("edgeKeepInMm", "Outer Skin Width (mm)", setup.config.edgeKeepInMm,
+                handleDoubleParam("edgeKeepInMm", tr("Outer Skin Width (mm)"), setup.config.edgeKeepInMm,
                                   sysCfg.edgeKeepInMm, "%.2f mm", 0.0, 30.0, dummyRebuild);
             }
         }
 
         float toolR = static_cast<float>(setup.config.cncToolRadiusMm);
-        if (ImGui::InputFloat("Min Cutout R (Endmill)", &toolR, 0.25f, 1.0f, "%.2f")) {
+        if (ImGui::InputFloat((std::string(tr("Min Cutout R (Endmill)")) + "###inToolR").c_str(), &toolR, 0.25f, 1.0f, "%.2f")) {
             setup.config.cncToolRadiusMm = std::clamp(static_cast<double>(toolR), 0.2, 15.0);
         }
         {
             bool dummyRebuild = false;
-            handleDoubleParam("cncToolRadiusMm", "Min Cutout R (Endmill)", setup.config.cncToolRadiusMm,
+            handleDoubleParam("cncToolRadiusMm", tr("Min Cutout R (Endmill)"), setup.config.cncToolRadiusMm,
                               sysCfg.cncToolRadiusMm, "%.2f mm", 0.2, 15.0, dummyRebuild);
         }
         float rib = static_cast<float>(setup.config.minRibWidthMm);
-        if (ImGui::InputFloat("Strut / Rib Width (mm)", &rib, 0.5f, 1.0f, "%.2f")) {
+        if (ImGui::InputFloat((std::string(tr("Strut / Rib Width (mm)")) + "###inRibW").c_str(), &rib, 0.5f, 1.0f, "%.2f")) {
             setup.config.minRibWidthMm = std::clamp(static_cast<double>(rib), 1.5, 30.0);
             autoNeedsRebuild = true;
         }
-        handleDoubleParam("minRibWidthMm", "Strut / Rib Width (mm)", setup.config.minRibWidthMm,
+        handleDoubleParam("minRibWidthMm", tr("Strut / Rib Width (mm)"), setup.config.minRibWidthMm,
                           sysCfg.minRibWidthMm, "%.2f mm", 1.5, 30.0, autoNeedsRebuild);
 
         // Design Rule check: minimum strut width >= 2 * tool diameter (= 4 * R_min)
         double minRecRib = 4.0 * setup.config.cncToolRadiusMm;
         if (setup.config.minRibWidthMm + 0.05 < minRecRib) {
             ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
-                               "Rule: Rib (%.1fmm) < 2x Tool Dia (%.1fmm)",
+                               tr("Rule: Rib (%.1fmm) < 2x Tool Dia (%.1fmm)"),
                                setup.config.minRibWidthMm, minRecRib);
             ImGui::SameLine();
-            if (ImGui::SmallButton("Fix")) {
+            if (ImGui::SmallButton((std::string(tr("Fix")) + "##btoFixRib").c_str())) {
                 setup.config.minRibWidthMm = minRecRib;
                 autoNeedsRebuild = true;
             }
@@ -2461,13 +2530,15 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
 
         if (isSimp && setup.config.autoSimpEnabled) {
             ImGui::Separator();
-            ImGui::Text("Weight Goal:");
-            const char* goalNames[] = {"Heavy (60%)", "Balanced (45%)", "Light (30%)"};
+            ImGui::Text("%s", tr("Weight Goal:"));
+            const char* goalNames[] = {tr("Heavy (60%)"), tr("Balanced (45%)"), tr("Light (30%)")};
             for (int gi = 0; gi < 3; ++gi) {
                 if (gi > 0) ImGui::SameLine();
                 bool active = (static_cast<int>(setup.config.autoSimpGoal) == gi);
                 if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.54f, 0.84f, 1.0f));
-                if (ImGui::SmallButton(goalNames[gi])) {
+                char gBtn[96];
+                std::snprintf(gBtn, sizeof(gBtn), "%s###goal_%d", goalNames[gi], gi);
+                if (ImGui::SmallButton(gBtn)) {
                     setup.config.autoSimpGoal = static_cast<AutoSimpWeightGoal>(gi);
                     autoNeedsRebuild = true;
                 }
@@ -2478,7 +2549,7 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                 bool hasU = (it != userNumDefaults_.end());
                 const char* uTxt = hasU ? goalNames[std::clamp(static_cast<int>(std::lround(it->second)), 0, 2)] : nullptr;
                 const char* sTxt = goalNames[static_cast<int>(sysCfg.autoSimpGoal)];
-                auto act = ui::paramDefaultMenu("autoSimpGoal", "Weight Goal", hasU, uTxt, sTxt, false);
+                auto act = ui::paramDefaultMenu("autoSimpGoal", tr("Weight Goal:"), hasU, uTxt, sTxt, false);
                 if (act == ui::ParamDefaultAction::SaveAsUserDefault) {
                     userNumDefaults_["autoSimpGoal"] = static_cast<double>(setup.config.autoSimpGoal);
                     persistUserDefaults();
@@ -2494,38 +2565,38 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                 }
             }
             if (showAdvancedSettings_) {
-                ImGui::TextDisabled("Auto Mesh: %.1f mm | %d iters | Heaviside 0/1",
+                ImGui::TextDisabled(tr("Auto Mesh: %.1f mm | %d iters | Heaviside 0/1"),
                                     setup.config.elementSizeMm, setup.config.maxIterations);
             }
         } else if (showAdvancedSettings_) {
             ImGui::Separator();
             if (isTruss) {
                 float bStep = static_cast<float>(setup.config.trussBoundaryStepMm);
-                if (ImGui::SliderFloat("Edge Node Step (mm)", &bStep, 20.0f, 100.0f, "%.0f")) {
+                if (ImGui::SliderFloat((std::string(tr("Edge Node Step (mm)")) + "###slBStep").c_str(), &bStep, 20.0f, 100.0f, "%.0f")) {
                     setup.config.trussBoundaryStepMm = bStep;
                 }
                 bool dummyRebuild = false;
-                handleDoubleParam("trussBoundaryStepMm", "Edge Node Step (mm)", setup.config.trussBoundaryStepMm,
+                handleDoubleParam("trussBoundaryStepMm", tr("Edge Node Step (mm)"), setup.config.trussBoundaryStepMm,
                                   sysCfg.trussBoundaryStepMm, "%.0f mm", 20.0, 100.0, dummyRebuild);
             } else if (isIsogrid) {
                 float pitch = static_cast<float>(setup.config.isogridPitchMm);
-                if (ImGui::SliderFloat("Isogrid Pitch (mm)", &pitch, 12.0f, 70.0f, "%.1f")) {
+                if (ImGui::SliderFloat((std::string(tr("Isogrid Pitch (mm)")) + "###slIsoPitch").c_str(), &pitch, 12.0f, 70.0f, "%.1f")) {
                     setup.config.isogridPitchMm = pitch;
                 }
                 bool dummyRebuild = false;
-                handleDoubleParam("isogridPitchMm", "Isogrid Pitch (mm)", setup.config.isogridPitchMm,
+                handleDoubleParam("isogridPitchMm", tr("Isogrid Pitch (mm)"), setup.config.isogridPitchMm,
                                   sysCfg.isogridPitchMm, "%.1f mm", 12.0, 70.0, dummyRebuild);
                 if (!setup.config.enforceSymmetry) {
                     float ang = static_cast<float>(setup.config.isogridAngleDeg);
-                    if (ImGui::SliderFloat("Lattice Angle (deg)", &ang, -60.0f, 60.0f, "%.0f")) {
+                    if (ImGui::SliderFloat((std::string(tr("Lattice Angle (deg)")) + "###slLatAng").c_str(), &ang, -60.0f, 60.0f, "%.0f")) {
                         setup.config.isogridAngleDeg = ang;
                     }
-                    handleDoubleParam("isogridAngleDeg", "Lattice Angle (deg)", setup.config.isogridAngleDeg,
+                    handleDoubleParam("isogridAngleDeg", tr("Lattice Angle (deg)"), setup.config.isogridAngleDeg,
                                       sysCfg.isogridAngleDeg, "%.0f deg", -60.0, 60.0, dummyRebuild);
                 }
             } else if (isSimp) {
                 float vf = static_cast<float>(setup.config.volumeFraction * 100.0);
-                if (ImGui::SliderFloat("Target Solid %", &vf, 15.0f, 85.0f, "%.0f%%")) {
+                if (ImGui::SliderFloat((std::string(tr("Target Solid %")) + "###slVf").c_str(), &vf, 15.0f, 85.0f, "%.0f%%")) {
                     setup.config.volumeFraction = vf / 100.0;
                 }
                 bool dummyRebuild = false;
@@ -2535,7 +2606,7 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                     char uBuf[32] = "", sBuf[32] = "";
                     if (hasU) std::snprintf(uBuf, sizeof(uBuf), "%.0f%%", it->second * 100.0);
                     std::snprintf(sBuf, sizeof(sBuf), "%.0f%%", sysCfg.volumeFraction * 100.0);
-                    auto act = ui::paramDefaultMenu("volumeFraction", "Target Solid %", hasU, hasU ? uBuf : nullptr, sBuf);
+                    auto act = ui::paramDefaultMenu("volumeFraction", tr("Target Solid %"), hasU, hasU ? uBuf : nullptr, sBuf);
                     if (act == ui::ParamDefaultAction::SaveAsUserDefault) {
                         userNumDefaults_["volumeFraction"] = setup.config.volumeFraction;
                         persistUserDefaults();
@@ -2549,16 +2620,16 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                     }
                 }
                 float h = static_cast<float>(setup.config.elementSizeMm);
-                if (ImGui::SliderFloat("Mesh Size (mm)", &h, 0.6f, 4.0f, "%.2f")) {
+                if (ImGui::SliderFloat((std::string(tr("Mesh Size (mm)")) + "###slMeshSz").c_str(), &h, 0.6f, 4.0f, "%.2f")) {
                     setup.config.elementSizeMm = h;
                 }
-                handleDoubleParam("elementSizeMm", "Mesh Size (mm)", setup.config.elementSizeMm,
+                handleDoubleParam("elementSizeMm", tr("Mesh Size (mm)"), setup.config.elementSizeMm,
                                   sysCfg.elementSizeMm, "%.2f mm", 0.6, 4.0, dummyRebuild);
-                ImGui::SliderInt("Max Iterations", &setup.config.maxIterations, 20, 140);
-                handleIntParam("maxIterations", "Max Iterations", setup.config.maxIterations,
+                ImGui::SliderInt((std::string(tr("Max Iterations")) + "###slMaxIt").c_str(), &setup.config.maxIterations, 20, 140);
+                handleIntParam("maxIterations", tr("Max Iterations"), setup.config.maxIterations,
                                sysCfg.maxIterations, 20, 140, dummyRebuild);
-                ImGui::Checkbox("Heaviside 0/1 Projection", &setup.config.useHeavisideProjection);
-                handleBoolParam("useHeavisideProjection", "Heaviside 0/1 Projection",
+                ImGui::Checkbox((std::string(tr("Heaviside 0/1 Projection")) + "###chkHeav").c_str(), &setup.config.useHeavisideProjection);
+                handleBoolParam("useHeavisideProjection", tr("Heaviside 0/1 Projection"),
                                 setup.config.useHeavisideProjection, sysCfg.useHeavisideProjection, dummyRebuild);
             }
         }
@@ -2568,10 +2639,10 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
         }
 
         if (showAdvancedSettings_ && (tool_ == CanvasTool::AddKeepIn || tool_ == CanvasTool::AddVoid)) {
-            ImGui::SliderFloat("Custom Pad Radius (mm)", &newRegionRadius_, 2.0f, 25.0f, "%.1f");
+            ImGui::SliderFloat((std::string(tr("Custom Pad Radius (mm)")) + "###slPadR").c_str(), &newRegionRadius_, 2.0f, 25.0f, "%.1f");
         }
         if (showAdvancedSettings_ && !setup.customRegions.empty()) {
-            ImGui::Text("Custom Keep-In / Void Pads (%zu):", setup.customRegions.size());
+            ImGui::Text(tr("Custom Keep-In / Void Pads (%zu):"), setup.customRegions.size());
             for (size_t i = 0; i < setup.customRegions.size(); ++i) {
                 ImGui::PushID(static_cast<int>(3000 + i));
                 auto& r = setup.customRegions[i];
@@ -2588,63 +2659,133 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
         ImGui::EndDisabled();
     }
 
-    // 3. Context-Sensitive Panel: Symmetry & Holes (Truss/Isogrid) OR Auto-SIMP (SIMP FEA)
-    if (!isSimp) {
-        if (ImGui::CollapsingHeader("3. Symmetry & Layout", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::BeginDisabled(busy);
-            bool dummyRebuild = false;
-            ImGui::Checkbox("Symmetry (C1=C2)", &setup.config.enforceSymmetry);
-            if (ImGui::IsItemHovered()) {
-                ui::showRichTooltip("Enforce Symmetric Contours (C1 = C2)", nullptr,
-                                    "Mirror optimization pockets across the detected or custom symmetry axis.");
+    // Shared Symmetry UI helper (used by both Truss/Isogrid and Auto-SIMP sections)
+    auto renderSymmetryControls = [&](const char* uidTag, bool allowEditMirrorToggle) {
+        bool dummyRebuild = false;
+        std::string symChk = std::string(tr("Symmetry (C1=C2)")) + "###sym_" + uidTag;
+        ImGui::Checkbox(symChk.c_str(), &setup.config.enforceSymmetry);
+        if (ImGui::IsItemHovered()) {
+            ui::showRichTooltip(tr("Enforce Symmetric Contours (C1 = C2 / D_N)"), nullptr,
+                                tr("Mirror or rotationally replicate cutouts across symmetry lines."));
+        }
+        handleBoolParam("enforceSymmetry", tr("Symmetry (C1=C2)"),
+                        setup.config.enforceSymmetry, sysCfg.enforceSymmetry, dummyRebuild);
+        if (!setup.config.enforceSymmetry) return;
+
+        SymmetryAxis2D curSym = (setup.config.useCustomSymmetry && setup.config.customSymmetryAxis.valid)
+                                    ? setup.config.customSymmetryAxis
+                                    : (rec.optResult.has_value() && rec.optResult->detectedSymmetry.valid
+                                           ? rec.optResult->detectedSymmetry
+                                           : setup.config.customSymmetryAxis);
+        if (!curSym.valid && !setup.config.useCustomSymmetry) {
+            curSym = TrussOptimizer::detectSymmetryAxis(board);
+        }
+
+        if (curSym.isCircular && curSym.detectedRotOrder == 0) {
+            ImGui::TextColored(ImVec4(0.38f, 0.90f, 1.0f, 1.0f),
+                               "%s", tr("Shape: Circular (infinite lines) — select N below"));
+        } else if (curSym.isCircular && curSym.detectedRotOrder >= 2) {
+            ImGui::TextColored(ImVec4(0.38f, 0.90f, 1.0f, 1.0f),
+                               tr("Shape: Circular + %d-fold Bolt Symmetry"), curSym.detectedRotOrder);
+        } else if (curSym.detectedRotOrder >= 2) {
+            ImGui::TextColored(ImVec4(0.40f, 0.90f, 0.55f, 1.0f),
+                               tr("Axis: %d-fold Rotational (err=%.2f mm)"), curSym.detectedRotOrder, curSym.errorMm);
+        } else if (curSym.valid) {
+            ImGui::TextColored(ImVec4(0.40f, 0.90f, 0.55f, 1.0f), tr("Axis: %s (err=%.2f mm)"),
+                               setup.config.useCustomSymmetry ? tr("Custom User Line") : tr("Auto-Detected (1 line)"),
+                               curSym.errorMm);
+        } else {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.30f, 1.0f),
+                               "%s", tr("No auto-symmetry found. Click 'Draw Line' to set one."));
+        }
+
+        std::string rotChk = std::string(tr("Rotational (N-fold)")) + "###rot_" + uidTag;
+        ImGui::Checkbox(rotChk.c_str(), &setup.config.useRotationalSymmetry);
+        if (ImGui::IsItemHovered()) {
+            ui::showRichTooltip(tr("Rotational / Radial Symmetry (D_N)"), nullptr,
+                                tr("Use N radial symmetry lines around the board center (spokes/sectors).\nEssential for circular disks, hubs, flanges, and wheels."));
+        }
+        handleBoolParam("useRotationalSymmetry", tr("Rotational (N-fold)"),
+                        setup.config.useRotationalSymmetry, sysCfg.useRotationalSymmetry, dummyRebuild);
+
+        if (setup.config.useRotationalSymmetry) {
+            std::string nLbl = std::string(tr("Sym Lines (N)")) + "###symN_" + uidTag;
+            if (ImGui::SliderInt(nLbl.c_str(), &setup.config.rotationalSymmetryLines, 2, 12)) {
+                setup.config.rotationalSymmetryLines = std::clamp(setup.config.rotationalSymmetryLines, 2, 12);
             }
-            handleBoolParam("enforceSymmetry", "Symmetry (C1=C2)",
-                            setup.config.enforceSymmetry, sysCfg.enforceSymmetry, dummyRebuild);
-            if (setup.config.enforceSymmetry) {
-                if (showAdvancedSettings_) {
-                    ImGui::Checkbox("Mirror Cancel & Combine Edits", &setup.config.mirrorPocketEdits);
-                    handleBoolParam("mirrorPocketEdits", "Mirror Cancel & Combine Edits",
-                                    setup.config.mirrorPocketEdits, sysCfg.mirrorPocketEdits, dummyRebuild);
-                }
-                SymmetryAxis2D curSym = setup.config.useCustomSymmetry
-                                            ? setup.config.customSymmetryAxis
-                                            : (rec.optResult.has_value() ? rec.optResult->detectedSymmetry
-                                                                         : setup.config.customSymmetryAxis);
-                if (curSym.valid) {
-                    ImGui::TextColored(ImVec4(0.40f, 0.90f, 0.55f, 1.0f), "Axis: %s (err=%.2f mm)",
-                                       setup.config.useCustomSymmetry ? "Custom User Line" : "Auto-Detected",
-                                       curSym.errorMm);
-                } else {
-                    ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.30f, 1.0f),
-                                       "No auto-symmetry found. Click 'Draw Line' to set one.");
-                }
-                if (ImGui::SmallButton("Auto-Detect Axis")) {
-                    setup.config.customSymmetryAxis = TrussOptimizer::detectSymmetryAxis(board);
-                    setup.config.useCustomSymmetry = false;
-                }
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Draw Line")) {
-                    tool_ = CanvasTool::DrawSymmetry;
-                    hasPendingSymStart_ = false;
-                }
+            handleIntParam("rotationalSymmetryLines", tr("Sym Lines (N)"),
+                           setup.config.rotationalSymmetryLines, sysCfg.rotationalSymmetryLines, 2, 12, dummyRebuild);
+
+            ImGui::TextDisabled("%s", tr("Quick:"));
+            for (int q : {3, 4, 5, 6, 8}) {
+                ImGui::SameLine(0.0f, 4.0f * uiScale_);
+                char qBuf[16];
+                std::snprintf(qBuf, sizeof(qBuf), "%d##%s_%d", q, uidTag, q);
+                bool activeQ = (setup.config.rotationalSymmetryLines == q);
+                if (activeQ) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.50f, 0.85f, 1.0f));
+                if (ImGui::SmallButton(qBuf)) setup.config.rotationalSymmetryLines = q;
+                if (activeQ) ImGui::PopStyleColor();
             }
 
+            if (showAdvancedSettings_) {
+                std::string angLbl = std::string(tr("Axis Angle (deg)")) + "###symAng_" + uidTag;
+                float angDeg = static_cast<float>(setup.config.rotationalAngleDeg);
+                if (ImGui::SliderFloat(angLbl.c_str(), &angDeg, 0.0f, 180.0f, "%.0f deg")) {
+                    setup.config.rotationalAngleDeg = std::clamp(static_cast<double>(angDeg), 0.0, 180.0);
+                }
+                handleDoubleParam("rotationalAngleDeg", tr("Axis Angle (deg)"),
+                                  setup.config.rotationalAngleDeg, sysCfg.rotationalAngleDeg, "%.0f deg", 0.0, 180.0, dummyRebuild);
+            }
+        }
+
+        if (allowEditMirrorToggle && showAdvancedSettings_) {
+            std::string mirLbl = std::string(tr("Mirror Cancel & Combine Edits")) + "###mir_" + uidTag;
+            ImGui::Checkbox(mirLbl.c_str(), &setup.config.mirrorPocketEdits);
+            handleBoolParam("mirrorPocketEdits", tr("Mirror Cancel & Combine Edits"),
+                            setup.config.mirrorPocketEdits, sysCfg.mirrorPocketEdits, dummyRebuild);
+        }
+
+        std::string autoBtn = std::string(tr("Auto-Detect Axis")) + "###symAuto_" + uidTag;
+        if (ImGui::SmallButton(autoBtn.c_str())) {
+            setup.config.customSymmetryAxis = TrussOptimizer::detectSymmetryAxis(board);
+            setup.config.useCustomSymmetry = false;
+            if (setup.config.customSymmetryAxis.isCircular || setup.config.customSymmetryAxis.detectedRotOrder >= 2) {
+                setup.config.useRotationalSymmetry = true;
+                int ord = setup.config.customSymmetryAxis.detectedRotOrder;
+                if (ord >= 2 && ord <= 12) setup.config.rotationalSymmetryLines = ord;
+            }
+        }
+        ImGui::SameLine();
+        std::string drawBtn = std::string(tr("Draw Line")) + "###symDraw_" + uidTag;
+        if (ImGui::SmallButton(drawBtn.c_str())) {
+            tool_ = CanvasTool::DrawSymmetry;
+            hasPendingSymStart_ = false;
+        }
+    };
+
+    // 3. Context-Sensitive Panel: Symmetry & Holes (Truss/Isogrid) OR Auto-SIMP (SIMP FEA)
+    if (!isSimp) {
+        if (ImGui::CollapsingHeader((std::string(tr("Symmetry")) + "###hdrSym").c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::BeginDisabled(busy);
+            bool dummyRebuild = false;
+            renderSymmetryControls("truss", true);
+
             if (isTruss && showAdvancedSettings_) {
-                ImGui::Checkbox("Auto-Merge Skinny Slivers (Uniform)", &setup.config.trussUniformSliverMerge);
-                handleBoolParam("trussUniformSliverMerge", "Auto-Merge Skinny Slivers",
+                ImGui::Checkbox((std::string(tr("Auto-Merge Skinny Slivers (Uniform)")) + "###chkSliver").c_str(), &setup.config.trussUniformSliverMerge);
+                handleBoolParam("trussUniformSliverMerge", tr("Auto-Merge Skinny Slivers"),
                                 setup.config.trussUniformSliverMerge, sysCfg.trussUniformSliverMerge, dummyRebuild);
-                ImGui::Checkbox("Only Connect Selected Holes", &setup.config.useOnlySelectedHoles);
-                handleBoolParam("useOnlySelectedHoles", "Only Connect Selected Holes",
+                ImGui::Checkbox((std::string(tr("Only Connect Selected Holes")) + "###chkSelHoles").c_str(), &setup.config.useOnlySelectedHoles);
+                handleBoolParam("useOnlySelectedHoles", tr("Only Connect Selected Holes"),
                                 setup.config.useOnlySelectedHoles, sysCfg.useOnlySelectedHoles, dummyRebuild);
-                if (ImGui::TreeNode("Select Truss Holes")) {
-                    if (ImGui::SmallButton("Select All")) {
+                if (ImGui::TreeNode((std::string(tr("Select Truss Holes")) + "###tnTrussHoles").c_str())) {
+                    if (ImGui::SmallButton((std::string(tr("Select All")) + "##btoSelAll").c_str())) {
                         setup.selectedTrussHoleIds.clear();
                         for (const auto& h : board.holes) {
                             if (h.radiusMm <= 12.0) setup.selectedTrussHoleIds.push_back(h.id);
                         }
                     }
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("Clear All")) setup.selectedTrussHoleIds.clear();
+                    if (ImGui::SmallButton((std::string(tr("Clear All")) + "##btoClrAll").c_str())) setup.selectedTrussHoleIds.clear();
 
                     const float treeW = ImGui::GetContentRegionAvail().x;
                     const bool twoCols = (treeW >= 260.0f * fs);
@@ -2670,14 +2811,14 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
             ImGui::EndDisabled();
         }
     } else {
-        if (ImGui::CollapsingHeader("3. Auto-SIMP Setup (1-Click FEA)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::CollapsingHeader((std::string(tr("Auto-SIMP")) + "###hdrAutoSimp").c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::BeginDisabled(busy);
             if (showAdvancedSettings_) {
                 bool autoModeRebuild = false;
-                if (ImGui::Checkbox("Auto-SIMP Mode (Recommended)", &setup.config.autoSimpEnabled)) {
+                if (ImGui::Checkbox((std::string(tr("Auto-SIMP Mode (Recommended)")) + "###chkAutoSimp").c_str(), &setup.config.autoSimpEnabled)) {
                     autoModeRebuild = true;
                 }
-                handleBoolParam("autoSimpEnabled", "Auto-SIMP Mode",
+                handleBoolParam("autoSimpEnabled", tr("Auto-SIMP Mode"),
                                 setup.config.autoSimpEnabled, sysCfg.autoSimpEnabled, autoModeRebuild);
                 if (autoModeRebuild && setup.config.autoSimpEnabled) {
                     if (!setup.autoRolesInitialized) {
@@ -2687,8 +2828,8 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                     }
                 }
             } else if (!setup.config.autoSimpEnabled) {
-                ImGui::TextDisabled("Manual FEA boundary conditions active.");
-                if (ImGui::SmallButton("Reset to 1-Click Auto-SIMP")) {
+                ImGui::TextDisabled("%s", tr("Manual FEA boundary conditions active."));
+                if (ImGui::SmallButton((std::string(tr("Reset to 1-Click Auto-SIMP")) + "###btnRstAutoSimp").c_str())) {
                     setup.config.autoSimpEnabled = true;
                     SimpOptimizer::initializeAutoSetup(board, setup);
                 }
@@ -2696,14 +2837,14 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
 
             if (setup.config.autoSimpEnabled) {
                 const char* scenNames[] = {
-                    "Omnidirectional Stiffness (Default)",
-                    "In-Plane Pull / Push (Axial)",
-                    "Transverse Shear / Bending",
-                    "Bearing / Shaft Torque",
-                    "Out-of-Plane Bending (2.5D)"
+                    tr("Omnidirectional Stiffness (Default)"),
+                    tr("In-Plane Pull / Push (Axial)"),
+                    tr("Transverse Shear / Bending"),
+                    tr("Bearing / Shaft Torque"),
+                    tr("Out-of-Plane Bending (2.5D)")
                 };
                 int sIdx = static_cast<int>(setup.config.autoSimpScenario);
-                if (ImGui::Combo("Load Scenario", &sIdx, scenNames, 5)) {
+                if (ImGui::Combo((std::string(tr("Load Scenario")) + "###cmbLoadScen").c_str(), &sIdx, scenNames, 5)) {
                     setup.config.autoSimpScenario = static_cast<AutoSimpScenario>(sIdx);
                     SimpOptimizer::rebuildAutoBoundaryConditions(board, setup);
                 }
@@ -2712,7 +2853,7 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                     bool hasU = (it != userNumDefaults_.end());
                     const char* uTxt = hasU ? scenNames[std::clamp(static_cast<int>(std::lround(it->second)), 0, 4)] : nullptr;
                     const char* sTxt = scenNames[static_cast<int>(sysCfg.autoSimpScenario)];
-                    auto act = ui::paramDefaultMenu("autoSimpScenario", "Load Scenario", hasU, uTxt, sTxt);
+                    auto act = ui::paramDefaultMenu("autoSimpScenario", tr("Load Scenario"), hasU, uTxt, sTxt);
                     if (act == ui::ParamDefaultAction::SaveAsUserDefault) {
                         userNumDefaults_["autoSimpScenario"] = static_cast<double>(setup.config.autoSimpScenario);
                         persistUserDefaults();
@@ -2731,59 +2872,30 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                 if (showAdvancedSettings_) {
                     float magN = static_cast<float>(setup.config.autoSimpLoadMagN);
                     bool loadRebuild = false;
-                    if (ImGui::InputFloat("Working Load (N)", &magN, 50.0f, 100.0f, "%.0f")) {
+                    if (ImGui::InputFloat((std::string(tr("Working Load (N)")) + "###inWorkLd").c_str(), &magN, 50.0f, 100.0f, "%.0f")) {
                         setup.config.autoSimpLoadMagN = std::clamp(static_cast<double>(magN), 10.0, 50000.0);
                         loadRebuild = true;
                     }
-                    handleDoubleParam("autoSimpLoadMagN", "Working Load (N)", setup.config.autoSimpLoadMagN,
+                    handleDoubleParam("autoSimpLoadMagN", tr("Working Load (N)"), setup.config.autoSimpLoadMagN,
                                       sysCfg.autoSimpLoadMagN, "%.0f N", 10.0, 50000.0, loadRebuild);
                     if (loadRebuild) {
                         SimpOptimizer::rebuildAutoBoundaryConditions(board, setup);
                     }
                 }
 
-                // C1 = C2 Symmetry Enforcement in SIMP
-                bool symRebuild = false;
-                ImGui::Checkbox("Symmetry (C1=C2)##simpSym", &setup.config.enforceSymmetry);
-                if (ImGui::IsItemHovered()) {
-                    ui::showRichTooltip("Enforce Symmetric Contours (C1 = C2)", nullptr,
-                                        "Enforce left-right symmetric density & cutout layout around the symmetry axis.");
-                }
-                handleBoolParam("enforceSymmetry", "Symmetry (C1=C2)",
-                                setup.config.enforceSymmetry, sysCfg.enforceSymmetry, symRebuild);
-                if (setup.config.enforceSymmetry) {
-                    SymmetryAxis2D curSym = (setup.config.useCustomSymmetry && setup.config.customSymmetryAxis.valid)
-                                                ? setup.config.customSymmetryAxis
-                                                : TrussOptimizer::detectSymmetryAxis(board);
-                    if (curSym.valid) {
-                        ImGui::TextColored(ImVec4(0.40f, 0.90f, 0.55f, 1.0f), "Axis: %s (err=%.2f mm)",
-                                           setup.config.useCustomSymmetry ? "Custom User Line" : "Auto-Detected",
-                                           curSym.errorMm);
-                    } else {
-                        ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.30f, 1.0f),
-                                           "No auto-symmetry found. Click 'Draw Line' to set one.");
-                    }
-                    if (ImGui::SmallButton("Auto-Detect Axis##simp")) {
-                        setup.config.customSymmetryAxis = TrussOptimizer::detectSymmetryAxis(board);
-                        setup.config.useCustomSymmetry = false;
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Draw Line##simp")) {
-                        tool_ = CanvasTool::DrawSymmetry;
-                        hasPendingSymStart_ = false;
-                    }
-                }
+                // Symmetry Enforcement in SIMP
+                renderSymmetryControls("simp", false);
 
                 ImGui::Separator();
-                ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.45f, 1.0f), "Fixed: %zu", setup.autoFixedHoleIds.size());
+                ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.45f, 1.0f), tr("Fixed: %zu"), setup.autoFixedHoleIds.size());
                 ImGui::SameLine(0.0f, 14.0f * uiScale_);
-                ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.42f, 1.0f), "Loaded: %zu", setup.autoLoadedHoleIds.size());
+                ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.42f, 1.0f), tr("Loaded: %zu"), setup.autoLoadedHoleIds.size());
 
-                if (ImGui::SmallButton("Tag Holes on Canvas")) {
+                if (ImGui::SmallButton((std::string(tr("Tag Holes on Canvas")) + "##btoTagHoles").c_str())) {
                     tool_ = CanvasTool::TagHoleRole;
                 }
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Re-Detect Roles")) {
+                if (ImGui::SmallButton((std::string(tr("Re-Detect Roles")) + "##btoRedetect").c_str())) {
                     SimpOptimizer::initializeAutoSetup(board, setup);
                 }
 
@@ -2835,10 +2947,10 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                         if (hasId(setup.autoFixedHoleIds, id)) nFix++;
                         else if (hasId(setup.autoLoadedHoleIds, id)) nLd++;
                     }
-                    const char* roleTag = (nFix > 0 && nLd == 0) ? "FIXED"
-                                        : (nLd > 0 && nFix == 0) ? "LOAD"
-                                        : (nFix > 0 && nLd > 0)  ? "MIXED"
-                                                                 : "FREE";
+                    const char* roleTag = (nFix > 0 && nLd == 0) ? tr("FIXED")
+                                        : (nLd > 0 && nFix == 0) ? tr("LOAD")
+                                        : (nFix > 0 && nLd > 0)  ? tr("MIXED")
+                                                                 : tr("FREE");
                     ImVec4 btnCol = (nFix > 0 && nLd == 0) ? ImVec4(0.16f, 0.56f, 0.28f, 1.0f)
                                   : (nLd > 0 && nFix == 0) ? ImVec4(0.74f, 0.22f, 0.22f, 1.0f)
                                                            : ImVec4(0.32f, 0.36f, 0.42f, 1.0f);
@@ -2859,31 +2971,31 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                     renderRoleButton(gInfo.first.c_str(), gInfo.second, uid++);
                 }
                 if (!largeBoreIds.empty()) {
-                    renderRoleButton("Large Bores", largeBoreIds, uid++);
+                    renderRoleButton(tr("Large Bores"), largeBoreIds, uid++);
                 }
             }
 
             // Advanced Manual FEA Drawer (shown when Show Advanced Settings is enabled)
-            if (showAdvancedSettings_ && ImGui::TreeNode("Advanced Manual FEA (Fx/Fy/Fz, Mesh)")) {
+            if (showAdvancedSettings_ && ImGui::TreeNode((std::string(tr("Advanced Manual FEA (Fx/Fy/Fz, Mesh)")) + "###tnAdvFea").c_str())) {
                 showAdvancedSimp_ = true;
                 if (setup.config.autoSimpEnabled) {
-                    if (ImGui::SmallButton("Switch to Full Manual FEA")) {
+                    if (ImGui::SmallButton((std::string(tr("Switch to Full Manual FEA")) + "###btnFullManFea").c_str())) {
                         setup.config.autoSimpEnabled = false;
                     }
                     float vf = static_cast<float>(setup.config.volumeFraction * 100.0);
-                    if (ImGui::SliderFloat("Target Solid %##adv", &vf, 15.0f, 85.0f, "%.0f%%")) {
+                    if (ImGui::SliderFloat((std::string(tr("Target Solid %")) + "##adv").c_str(), &vf, 15.0f, 85.0f, "%.0f%%")) {
                         setup.config.volumeFraction = vf / 100.0;
                         setup.config.autoSimpEnabled = false;
                     }
                     float h = static_cast<float>(setup.config.elementSizeMm);
-                    if (ImGui::SliderFloat("Mesh Size (mm)##adv", &h, 0.6f, 4.0f, "%.2f")) {
+                    if (ImGui::SliderFloat((std::string(tr("Mesh Size (mm)")) + "##adv").c_str(), &h, 0.6f, 4.0f, "%.2f")) {
                         setup.config.elementSizeMm = h;
                         setup.config.autoSimpEnabled = false;
                     }
-                    if (ImGui::SliderInt("Max Iterations##adv", &setup.config.maxIterations, 20, 140)) {
+                    if (ImGui::SliderInt((std::string(tr("Max Iterations")) + "##adv").c_str(), &setup.config.maxIterations, 20, 140)) {
                         setup.config.autoSimpEnabled = false;
                     }
-                    if (ImGui::Checkbox("Heaviside 0/1 Projection##adv", &setup.config.useHeavisideProjection)) {
+                    if (ImGui::Checkbox((std::string(tr("Heaviside 0/1 Projection")) + "##adv").c_str(), &setup.config.useHeavisideProjection)) {
                         setup.config.autoSimpEnabled = false;
                     }
                     ImGui::Separator();
@@ -2903,12 +3015,12 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                     }
                 }
                 if (!neighborGroups.empty()) {
-                    ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Quick-Assign Hole Groups:");
+                    ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "%s", tr("Quick-Assign Hole Groups:"));
                     for (const auto& [gName, gHoles] : neighborGroups) {
                         ImGui::PushID(gName.c_str());
                         ImGui::Text("  %s (%zu)", gName.c_str(), gHoles.size());
                         ImGui::SameLine();
-                        if (ImGui::SmallButton("Fix All")) {
+                        if (ImGui::SmallButton((std::string(tr("Fix All")) + "##btoFixAll").c_str())) {
                             setup.config.autoSimpEnabled = false;
                             for (const auto* h : gHoles) {
                                 BoardSupport s;
@@ -2921,7 +3033,7 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                             }
                         }
                         ImGui::SameLine();
-                        if (ImGui::SmallButton("Load All")) {
+                        if (ImGui::SmallButton((std::string(tr("Load All")) + "##btoLoadAll").c_str())) {
                             setup.config.autoSimpEnabled = false;
                             double invN = 1.0 / static_cast<double>(gHoles.size());
                             for (const auto* h : gHoles) {
@@ -2943,19 +3055,19 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                     ImGui::Separator();
                 }
 
-                ImGui::Text("Supports (%zu)", setup.supports.size());
+                ImGui::Text(tr("Supports (%zu)"), setup.supports.size());
                 if (!setup.supports.empty()) {
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("Clear##sup")) {
+                    if (ImGui::SmallButton((std::string(tr("Clear")) + "##sup").c_str())) {
                         setup.config.autoSimpEnabled = false;
                         setup.supports.clear();
                     }
                 }
                 ImGui::SameLine(0.0f, 16.0f * uiScale_);
-                ImGui::Text("Loads (%zu)", setup.loads.size());
+                ImGui::Text(tr("Loads (%zu)"), setup.loads.size());
                 if (!setup.loads.empty()) {
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("Clear##ld")) {
+                    if (ImGui::SmallButton((std::string(tr("Clear")) + "##ld").c_str())) {
                         setup.config.autoSimpEnabled = false;
                         setup.loads.clear();
                     }
@@ -2971,10 +3083,10 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
     ImGui::Spacing();
     const bool recDone = (rec.optResult.has_value() && rec.optResult->valid);
     if (busy && runningBoardId_ == rec.id) {
-        ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "Status: OPTIMIZING...");
+        ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "%s", tr("Status: OPTIMIZING..."));
     } else if (recDone) {
         ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.48f, 1.0f),
-                           "DONE  -%.1f%% | %zu cuts",
+                           tr("DONE  -%.1f%% | %zu cuts"),
                            rec.optResult->massReductionPct,
                            rec.optResult->smoothedCutouts2d.size());
         auto nit = syncedFromNote_.find(rec.id);
@@ -2983,21 +3095,21 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
             ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "(%s)", nit->second.c_str());
         }
     } else {
-        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.28f, 1.0f), "PENDING");
+        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.28f, 1.0f), "%s", tr("PENDING"));
     }
 
     const float runBtnH = std::max(36.0f * uiScale_, ImGui::GetFrameHeight() * 1.45f);
     if (!busy) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.56f, 0.28f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.68f, 0.36f, 1.0f));
-        const char* runLbl = recDone ? "Re-Run Optimization" : "Run Optimization";
-        if (ImGui::Button(runLbl, ImVec2(-1.0f, runBtnH))) {
+        std::string runLbl = std::string(recDone ? tr("Re-Run Optimization") : tr("Run Optimization")) + "###btoRunBtn";
+        if (ImGui::Button(runLbl.c_str(), ImVec2(-1.0f, runBtnH))) {
             startOptimization(rec);
         }
         ImGui::PopStyleColor(2);
     } else {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.22f, 0.22f, 1.0f));
-        if (ImGui::Button("Cancel", ImVec2(-1.0f, runBtnH))) {
+        if (ImGui::Button((std::string(tr("Cancel")) + "###btoCancelBtn").c_str(), ImVec2(-1.0f, runBtnH))) {
             cancelOptimization();
         }
         ImGui::PopStyleColor();
@@ -3006,7 +3118,7 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
     if (isSimp) {
         std::lock_guard<std::mutex> lk(mutex_);
         if (!liveCompliancePlot_.empty()) {
-            ImGui::PlotLines("Compliance", liveCompliancePlot_.data(),
+            ImGui::PlotLines(tr("Compliance"), liveCompliancePlot_.data(),
                              static_cast<int>(liveCompliancePlot_.size()), 0, nullptr,
                              FLT_MAX, FLT_MAX, ImVec2(-1.0f, 55.0f * uiScale_));
         }
@@ -3016,43 +3128,31 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
     if (rec.optResult.has_value() && rec.optResult->valid) {
         auto& r = *rec.optResult;
         ImGui::Separator();
-        const char* modeTxt = (r.mfgModeUsed == ManufacturingMode::Pocket25D)
-                                  ? ((r.pocketSidesUsed == PocketSideMode::DoubleSided) ? "2.5D Double-Sided" : "2.5D Single-Sided")
-                                  : "2D Through-Cut";
-        const char* methTxt = (r.methodUsed == OptMethod::Isogrid) ? "Isogrid"
-                            : (r.methodUsed == OptMethod::Simp)    ? "SIMP FEA"
-                                                                   : "Hole-to-Hole Truss";
-        ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "Results [%s | %s]", modeTxt, methTxt);
-        ImGui::Text("Solve Time  : %.2f s", r.solveSeconds);
-        ImGui::Text("Board Mass  : %.1f g -> %.1f g  (-%.1f%%)",
-                    r.originalMassGrams, r.optimizedMassGrams, r.massReductionPct);
-        if (r.mfgModeUsed == ManufacturingMode::Pocket25D) {
-            ImGui::Text("Floor / Cut : %.2f mm web | %.2f mm pocket depth",
-                        r.pocketFloorMmUsed, r.pocketDepthPerSideMm);
-        }
-        if (r.hasFeaVerification) {
-            ImGui::Text("Max Disp    : %.4f -> %.4f mm", r.originalMaxDispMm, r.optimizedMaxDispMm);
-            ImGui::Text("Max Stress  : %.1f -> %.1f MPa (SF=%.2f)",
-                        r.originalMaxStressMPa, r.optimizedMaxStressMPa, r.safetyFactor);
-        }
 
         if (r.cutoutEnabled.size() != r.smoothedCutouts2d.size()) {
             r.cutoutEnabled.assign(r.smoothedCutouts2d.size(), 1);
         }
         int activeCutouts = 0;
         for (uint8_t f : r.cutoutEnabled) if (f) activeCutouts++;
-        ImGui::Text("CNC Pockets : %d / %zu active (Min R >= %.2f mm)",
-                    activeCutouts, r.smoothedCutouts2d.size(), setup.config.cncToolRadiusMm);
+
+        ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f),
+                           tr("Mass: %.1f g -> %.1f g (-%.1f%%)  |  Pockets: %d / %zu"),
+                           r.originalMassGrams, r.optimizedMassGrams, r.massReductionPct,
+                           activeCutouts, r.smoothedCutouts2d.size());
+        if (r.hasFeaVerification) {
+            ImGui::Text(tr("Stress: %.1f MPa (SF %.2f)  |  Disp: %.4f mm"),
+                        r.optimizedMaxStressMPa, r.safetyFactor, r.optimizedMaxDispMm);
+        }
 
         if (!r.smoothedCutouts2d.empty() && !busy) {
             if (!r.pocketCells.empty()) {
-                if (ImGui::SmallButton("Combine Adjacent")) {
+                if (ImGui::SmallButton((std::string(tr("Combine Adjacent")) + "##btoCombAdj").c_str())) {
                     tool_ = CanvasTool::CombinePockets;
                     pendingCombineIdx_ = -1;
                 }
                 ImGui::SameLine();
             }
-            if (ImGui::SmallButton("Restore All")) {
+            if (ImGui::SmallButton((std::string(tr("Restore All")) + "##btoRestAll").c_str())) {
                 pushUndoSnapshot(rec);
                 std::fill(r.cutoutEnabled.begin(), r.cutoutEnabled.end(), 1);
                 TrussOptimizer::reverifyActiveCutouts(board, setup, r);
@@ -3063,7 +3163,7 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                 }
             }
             ImGui::SameLine();
-            if (ImGui::SmallButton("Cancel All")) {
+            if (ImGui::SmallButton((std::string(tr("Cancel All")) + "##btoCanAll").c_str())) {
                 pushUndoSnapshot(rec);
                 std::fill(r.cutoutEnabled.begin(), r.cutoutEnabled.end(), 0);
                 TrussOptimizer::reverifyActiveCutouts(board, setup, r);
@@ -3073,16 +3173,17 @@ void BoardOptView::renderRightControls(LoadedSession& session, BodyRecord& rec, 
                     syncToSimilarBoards(session, rec, syncedIds);
                 }
             }
-            if (ImGui::TreeNode("Manage Individual Pockets")) {
+            if (showAdvancedSettings_ && ImGui::TreeNode((std::string(tr("Manage Individual Pockets")) + "###tnManagePkt").c_str())) {
                 bool changed = false;
                 const float treeW = ImGui::GetContentRegionAvail().x;
                 const bool twoCols = (treeW >= 260.0f * fs);
                 const float col2X = ImGui::GetCursorPosX() + std::max(140.0f * fs, treeW * 0.50f);
                 for (size_t k = 0; k < r.smoothedCutouts2d.size(); ++k) {
                     bool en = (r.cutoutEnabled[k] != 0);
-                    char lbl[48];
-                    std::snprintf(lbl, sizeof(lbl), "Pocket #%zu##pk%zu", k + 1, k);
-                    if (ImGui::Checkbox(lbl, &en)) {
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), tr("Pocket #%zu"), k + 1);
+                    std::string pktChk = std::string(lbl) + "###pk" + std::to_string(k);
+                    if (ImGui::Checkbox(pktChk.c_str(), &en)) {
                         if (!changed) pushUndoSnapshot(rec);
                         r.cutoutEnabled[k] = en ? 1 : 0;
                         changed = true;
@@ -3158,12 +3259,12 @@ void BoardOptView::renderDemoModal() {
         demoPlaying_ = !demoPlaying_;
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("< Prev")) {
+    if (ImGui::SmallButton((std::string(tr("< Prev")) + "##btoDemoPrev").c_str())) {
         demoChapter_ = (demoChapter_ + 3) % 4;
         demoClock_ = 0.0f;
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Next >")) {
+    if (ImGui::SmallButton((std::string(tr("Next >")) + "##btoDemoNext").c_str())) {
         demoChapter_ = (demoChapter_ + 1) % 4;
         demoClock_ = 0.0f;
     }
@@ -3369,7 +3470,7 @@ void BoardOptView::renderDemoModal() {
     };
     ImGui::TextWrapped("%s", captions[demoChapter_]);
     ImGui::Spacing();
-    if (ImGui::Button("Got It — Start Optimizing", ImVec2(210.0f * fs, 0.0f))) {
+    if (ImGui::Button((std::string(tr("Got It — Start Optimizing")) + "##btoGotIt").c_str(), ImVec2(210.0f * fs, 0.0f))) {
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();

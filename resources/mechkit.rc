@@ -1,7 +1,7 @@
 #include <winver.h>
 
-#ifdef HAS_TUNPO_ICON
-101 ICON "tunpo.ico"
+#ifdef HAS_MECHKIT_ICON
+101 ICON "mechkit.ico"
 #endif
 
 VS_VERSION_INFO VERSIONINFO
@@ -17,12 +17,12 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName",      "Tunpo\0"
-            VALUE "FileDescription",  "Tunpo - Board Parts Topology Optimization\0"
+            VALUE "CompanyName",      "MechKit\0"
+            VALUE "FileDescription",  "MechKit - CAD Automation & Fabrication Suite\0"
             VALUE "FileVersion",      "0.0.2.0\0"
-            VALUE "InternalName",     "Tunpo\0"
-            VALUE "OriginalFilename", "Tunpo.exe\0"
-            VALUE "ProductName",      "Tunpo\0"
+            VALUE "InternalName",     "MechKit\0"
+            VALUE "OriginalFilename", "MechKit.exe\0"
+            VALUE "ProductName",      "MechKit\0"
             VALUE "ProductVersion",   "0.0.2\0"
         END
     END

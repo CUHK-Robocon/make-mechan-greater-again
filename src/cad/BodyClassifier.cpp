@@ -12,6 +12,7 @@
 #include <Bnd_OBB.hxx>
 #include <GCPnts_QuasiUniformDeflection.hxx>
 #include <GProp_GProps.hxx>
+#include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_SurfaceType.hxx>
 #include <Poly_Triangulation.hxx>
 #include <TopExp.hxx>
@@ -20,6 +21,7 @@
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <TopoDS_Wire.hxx>
 #include <gp_Cylinder.hxx>
 #include <gp_Dir.hxx>
@@ -54,6 +56,7 @@ struct CylinderSummary {
     bool isInnerHole = false;
     double zMin = 0.0;
     double zMax = 0.0;
+    double angularSpanRad = 0.0;
 };
 
 Vec3 toVec3(const gp_Pnt& p) { return {p.X(), p.Y(), p.Z()}; }
@@ -66,31 +69,66 @@ double dot3(const gp_Dir& a, const gp_Dir& b) {
 
 // Samples a wire into 2D points in the board's (origin, U, V) plane
 std::vector<Vec2> sampleWireTo2D(const TopoDS_Wire& wire,
+                                 const TopoDS_Face& face,
                                  const gp_Pnt& origin,
                                  const gp_Dir& uDir,
                                  const gp_Dir& vDir) {
     std::vector<Vec2> pts;
-    BRepTools_WireExplorer exp(wire);
+    auto appendWorldPt = [&](const gp_Pnt& p) {
+        gp_Vec rel(origin, p);
+        double u = rel.Dot(uDir);
+        double v = rel.Dot(vDir);
+        if (!std::isfinite(u) || !std::isfinite(v)) return;
+        if (!pts.empty()) {
+            double dx = u - pts.back().x;
+            double dy = v - pts.back().y;
+            if (dx * dx + dy * dy < 1e-8) return;
+        }
+        pts.push_back({u, v});
+    };
+
+    BRepTools_WireExplorer exp = face.IsNull()
+                                     ? BRepTools_WireExplorer(wire)
+                                     : BRepTools_WireExplorer(wire, face);
     for (; exp.More(); exp.Next()) {
         TopoDS_Edge edge = exp.Current();
         if (BRep_Tool::Degenerated(edge)) continue;
         BRepAdaptor_Curve curve(edge);
-        GCPnts_QuasiUniformDeflection sampler(curve, 0.25);
         bool reversed = (edge.Orientation() == TopAbs_REVERSED);
-        if (sampler.IsDone() && sampler.NbPoints() >= 2) {
-            int n = sampler.NbPoints();
-            for (int k = 1; k < n; ++k) { // omit last point so consecutive edges don't duplicate
-                int idx = reversed ? (n - k + 1) : k;
-                gp_Pnt p = sampler.Value(idx);
-                gp_Vec rel(origin, p);
-                pts.push_back({rel.Dot(uDir), rel.Dot(vDir)});
+        double f = curve.FirstParameter();
+        double l = curve.LastParameter();
+        GeomAbs_CurveType ctype = curve.GetType();
+
+        if (ctype == GeomAbs_Line) {
+            appendWorldPt(curve.Value(reversed ? l : f));
+            continue;
+        }
+
+        GCPnts_QuasiUniformDeflection sampler(curve, 0.04);
+        int nb = sampler.IsDone() ? sampler.NbPoints() : 0;
+        if (nb >= 3 || (nb == 2 && !BRep_Tool::IsClosed(edge))) {
+            for (int k = 1; k < nb; ++k) { // omit last point so consecutive edges don't duplicate
+                int idx = reversed ? (nb - k + 1) : k;
+                appendWorldPt(sampler.Value(idx));
             }
         } else {
-            double f = curve.FirstParameter();
-            double l = curve.LastParameter();
-            gp_Pnt p = curve.Value(reversed ? l : f);
-            gp_Vec rel(origin, p);
-            pts.push_back({rel.Dot(uDir), rel.Dot(vDir)});
+            double span = std::abs(l - f);
+            int samples = std::clamp(static_cast<int>(std::ceil(span / 0.1)), 12, 128);
+            for (int k = 0; k < samples; ++k) {
+                double frac = static_cast<double>(k) / static_cast<double>(samples);
+                double t = reversed ? (l - frac * (l - f)) : (f + frac * (l - f));
+                appendWorldPt(curve.Value(t));
+            }
+        }
+    }
+
+    while (pts.size() >= 2) {
+        double dx = pts.front().x - pts.back().x;
+        double dy = pts.front().y - pts.back().y;
+        if (dx * dx + dy * dy < 1e-8) {
+            pts.pop_back();
+        } else {
+            break;
         }
     }
     return pts;
@@ -198,17 +236,20 @@ ParallelPairResult findBestBoardPlanePair(const TopoDS_Shape& shape,
 void collectPlanesAndCylinders(const TopoDS_Shape& shape,
                                std::vector<PlaneCluster>& planeClusters,
                                std::vector<CylinderSummary>& cylinders,
+                               double& totalSurfaceArea,
                                double& totalPlanarArea,
                                double& totalCylArea) {
+    totalSurfaceArea = 0.0;
     totalPlanarArea = 0.0;
     totalCylArea = 0.0;
 
     for (TopExp_Explorer exp(shape, TopAbs_FACE); exp.More(); exp.Next()) {
         TopoDS_Face face = TopoDS::Face(exp.Current());
         GProp_GProps fProps;
-        BRepGProp::SurfaceProperties(face, fProps);
-        double area = fProps.Mass();
+        BRepGProp::SurfaceProperties(face, fProps, Standard_False, Standard_True);
+        double area = std::abs(fProps.Mass());
         if (area < 1e-4) continue;
+        totalSurfaceArea += area;
         gp_Pnt fCenter = fProps.CentreOfMass();
 
         BRepAdaptor_Surface surf(face, Standard_True);
@@ -262,6 +303,7 @@ void collectPlanesAndCylinders(const TopoDS_Shape& shape,
             BRepTools::UVBounds(face, u1, u2, v1, v2);
             cs.zMin = v1;
             cs.zMax = v2;
+            cs.angularSpanRad = std::abs(u2 - u1);
             cylinders.push_back(cs);
         }
     }
@@ -297,7 +339,7 @@ void populateBoardGeometryFromPair(const TopoDS_Shape& shape,
 
     if (!mainFace.IsNull()) {
         TopoDS_Wire outerWire = BRepTools::OuterWire(mainFace);
-        info.outerContour2d = sampleWireTo2D(outerWire, pair.midOrigin, uDir, vDir);
+        info.outerContour2d = sampleWireTo2D(outerWire, mainFace, pair.midOrigin, uDir, vDir);
 
         double uMin = std::numeric_limits<double>::max();
         double uMax = std::numeric_limits<double>::lowest();
@@ -317,20 +359,27 @@ void populateBoardGeometryFromPair(const TopoDS_Shape& shape,
         for (TopExp_Explorer wExp(mainFace, TopAbs_WIRE); wExp.More(); wExp.Next()) {
             TopoDS_Wire w = TopoDS::Wire(wExp.Current());
             if (w.IsSame(outerWire)) continue;
-            auto loop = sampleWireTo2D(w, pair.midOrigin, uDir, vDir);
+            auto loop = sampleWireTo2D(w, mainFace, pair.midOrigin, uDir, vDir);
             if (loop.size() >= 3) {
                 info.innerLoops2d.push_back(std::move(loop));
             }
         }
     }
 
-    // Extract circular holes whose cylindrical axis is parallel to the board normal
-    int nextHoleId = 1;
+    // Group split cylindrical faces sharing (center2d, radius) and sum angular span
+    // so partial concave fillets (< 315 deg) are NOT misclassified as full-circle holes.
+    struct HoleCandidate {
+        Vec3 center3d{};
+        Vec2 center2d{};
+        double radiusMm = 0.0;
+        double maxCylLen = 0.0;
+        double totalAngSpanRad = 0.0;
+    };
+    std::vector<HoleCandidate> holeCands;
     for (const auto& c : cylinders) {
         if (!c.isInnerHole) continue;
         if (std::abs(dot3(c.axis, pair.normal)) < 0.98) continue;
 
-        // Project cylinder axis onto the board mid-plane
         gp_Vec rel(pair.midOrigin, c.axisPoint);
         double alongN = rel.Dot(pair.normal);
         gp_Pnt proj3d(
@@ -340,30 +389,42 @@ void populateBoardGeometryFromPair(const TopoDS_Shape& shape,
         );
         gp_Vec relMid(pair.midOrigin, proj3d);
         Vec2 c2d{relMid.Dot(uDir), relMid.Dot(vDir)};
+        double cylLen = std::abs(c.zMax - c.zMin);
 
-        // Deduplicate split cylindrical faces belonging to the same hole
-        bool dup = false;
-        for (const auto& existing : info.holes) {
-            double dx = existing.center2d.x - c2d.x;
-            double dy = existing.center2d.y - c2d.y;
-            if (std::hypot(dx, dy) < 0.25 && std::abs(existing.radiusMm - c.radius) < 0.25) {
-                dup = true;
+        bool merged = false;
+        for (auto& cand : holeCands) {
+            double dx = cand.center2d.x - c2d.x;
+            double dy = cand.center2d.y - c2d.y;
+            if (std::hypot(dx, dy) < 0.25 && std::abs(cand.radiusMm - c.radius) < 0.25) {
+                cand.totalAngSpanRad += c.angularSpanRad;
+                cand.maxCylLen = std::max(cand.maxCylLen, cylLen);
+                merged = true;
                 break;
             }
         }
-        if (dup) continue;
+        if (!merged) {
+            HoleCandidate hc;
+            hc.center3d = toVec3(proj3d);
+            hc.center2d = c2d;
+            hc.radiusMm = c.radius;
+            hc.maxCylLen = cylLen;
+            hc.totalAngSpanRad = c.angularSpanRad;
+            holeCands.push_back(hc);
+        }
+    }
 
+    int nextHoleId = 1;
+    for (const auto& hc : holeCands) {
+        if (hc.totalAngSpanRad < 5.5) continue; // ~315 deg threshold filters 90-deg fillets & 180-deg slot ends
         HoleFeature h;
         h.id = nextHoleId++;
-        h.center3d = toVec3(proj3d);
+        h.center3d = hc.center3d;
         h.axis3d = toVec3(pair.normal);
-        h.center2d = c2d;
-        h.radiusMm = c.radius;
-        double cylLen = std::abs(c.zMax - c.zMin);
-        h.isThrough = (cylLen >= 0.85 * pair.thickness);
-        // Small/medium holes (e.g. M2..M10 bolts or bearings) default to keep-in rings; huge cutouts default to void
-        h.keepIn = (c.radius <= 12.0);
-        h.keepInWallMm = std::clamp(c.radius * 0.85, 2.5, 6.0);
+        h.center2d = hc.center2d;
+        h.radiusMm = hc.radiusMm;
+        h.isThrough = (hc.maxCylLen >= 0.85 * pair.thickness);
+        h.keepIn = (hc.radiusMm <= 12.0);
+        h.keepInWallMm = std::clamp(hc.radiusMm * 0.85, 2.5, 6.0);
         info.holes.push_back(std::move(h));
     }
 }
@@ -373,8 +434,8 @@ void populateBoardGeometryFromPair(const TopoDS_Shape& shape,
 bool BodyClassifier::extractBoardGeometry(const TopoDS_Shape& shape, BoardGeometryInfo& outInfo) {
     std::vector<PlaneCluster> planes;
     std::vector<CylinderSummary> cylinders;
-    double planarArea = 0.0, cylArea = 0.0;
-    collectPlanesAndCylinders(shape, planes, cylinders, planarArea, cylArea);
+    double totalArea = 0.0, planarArea = 0.0, cylArea = 0.0;
+    collectPlanesAndCylinders(shape, planes, cylinders, totalArea, planarArea, cylArea);
 
     auto pair = findBestBoardPlanePair(shape, planes);
     if (!pair.found) return false;
@@ -384,19 +445,15 @@ bool BodyClassifier::extractBoardGeometry(const TopoDS_Shape& shape, BoardGeomet
 }
 
 void BodyClassifier::classifyBody(const TopoDS_Shape& shape, BodyRecord& record) {
-    // 1. Volume, Surface Area, Centroid
+    // 1. Volume, Centroid (reusing triangulation when present avoids slow NURBS Gauss quadrature)
     GProp_GProps volProps;
-    BRepGProp::VolumeProperties(shape, volProps);
+    BRepGProp::VolumeProperties(shape, volProps, Standard_False, Standard_False, Standard_True);
     record.volumeMm3 = std::abs(volProps.Mass());
     record.centroid = toVec3(volProps.CentreOfMass());
 
-    GProp_GProps surfProps;
-    BRepGProp::SurfaceProperties(shape, surfProps);
-    record.surfaceAreaMm2 = std::abs(surfProps.Mass());
-
     // 2. Axis-aligned bounding box
     Bnd_Box aabb;
-    BRepBndLib::Add(shape, aabb, Standard_False);
+    BRepBndLib::Add(shape, aabb, Standard_True);
     if (!aabb.IsVoid()) {
         double xmin, ymin, zmin, xmax, ymax, zmax;
         aabb.Get(xmin, ymin, zmin, xmax, ymax, zmax);
@@ -405,8 +462,9 @@ void BodyClassifier::classifyBody(const TopoDS_Shape& shape, BodyRecord& record)
     }
 
     // 3. Oriented Bounding Box (crucial for angled Robot tubes & boards!)
+    // Use existing triangulation when present for fast OBB without expensive NURBS surface optimization
     Bnd_OBB obb;
-    BRepBndLib::AddOBB(shape, obb, Standard_False, Standard_True, Standard_False);
+    BRepBndLib::AddOBB(shape, obb, Standard_True, Standard_False, Standard_False);
     std::array<std::pair<double, gp_Dir>, 3> axes = {{
         {2.0 * obb.XHSize(), gp_Dir(obb.XDirection())},
         {2.0 * obb.YHSize(), gp_Dir(obb.YDirection())},
@@ -422,12 +480,14 @@ void BodyClassifier::classifyBody(const TopoDS_Shape& shape, BodyRecord& record)
     double obbVol = L1 * L2 * L3;
     double fillRatio = (obbVol > 1e-6) ? (record.volumeMm3 / obbVol) : 0.0;
 
-    // 4. Analyze planar and cylindrical faces
+    // 4. Analyze planar and cylindrical faces (computes total surfaceAreaMm2 in the same single pass!)
     std::vector<PlaneCluster> planes;
     std::vector<CylinderSummary> cylinders;
+    double totalSurfArea = 0.0;
     double totalPlanarArea = 0.0;
     double totalCylArea = 0.0;
-    collectPlanesAndCylinders(shape, planes, cylinders, totalPlanarArea, totalCylArea);
+    collectPlanesAndCylinders(shape, planes, cylinders, totalSurfArea, totalPlanarArea, totalCylArea);
+    record.surfaceAreaMm2 = totalSurfArea;
 
     auto boardPair = findBestBoardPlanePair(shape, planes);
 
@@ -610,6 +670,147 @@ void BodyClassifier::classifyBody(const TopoDS_Shape& shape, BodyRecord& record)
     record.optimizeTarget = (record.predictedCategory == BodyCategory::Board &&
                              record.boardInfo.has_value() &&
                              record.boardInfo->planarAreaMm2 >= 1500.0);
+    classifyFabricationKind(shape, record);
+}
+
+bool BodyClassifier::detectBoardIs25D(const TopoDS_Shape& shape,
+                                      const BoardGeometryInfo& board,
+                                      std::string& reasonOut) {
+    if (shape.IsNull() || board.thicknessMm <= 1e-4) {
+        reasonOut = "Pure 2D through-thickness profile";
+        return false;
+    }
+
+    const gp_Pnt orig(board.planeOrigin.x, board.planeOrigin.y, board.planeOrigin.z);
+    const gp_Dir bNorm(board.planeNormal.x, board.planeNormal.y, board.planeNormal.z);
+    const double halfT = 0.5 * board.thicknessMm;
+
+    auto faceNormalZSpan = [&](const TopoDS_Shape& subShape) -> double {
+        double minP = std::numeric_limits<double>::max();
+        double maxP = std::numeric_limits<double>::lowest();
+        int vCnt = 0;
+        for (TopExp_Explorer vExp(subShape, TopAbs_VERTEX); vExp.More(); vExp.Next()) {
+            gp_Pnt vp = BRep_Tool::Pnt(TopoDS::Vertex(vExp.Current()));
+            double p = (vp.X() - orig.X()) * bNorm.X() +
+                       (vp.Y() - orig.Y()) * bNorm.Y() +
+                       (vp.Z() - orig.Z()) * bNorm.Z();
+            minP = std::min(minP, p);
+            maxP = std::max(maxP, p);
+            vCnt++;
+        }
+        return (vCnt >= 2) ? (maxP - minP) : board.thicknessMm;
+    };
+
+    for (TopExp_Explorer exp(shape, TopAbs_FACE); exp.More(); exp.Next()) {
+        TopoDS_Face face = TopoDS::Face(exp.Current());
+        GProp_GProps fProps;
+        BRepGProp::SurfaceProperties(face, fProps);
+        double area = std::abs(fProps.Mass());
+        if (area < 0.2) continue;
+        gp_Pnt fCenter = fProps.CentreOfMass();
+
+        BRepAdaptor_Surface surf(face, Standard_True);
+        GeomAbs_SurfaceType stype = surf.GetType();
+
+        if (stype == GeomAbs_Plane) {
+            gp_Dir n = surf.Plane().Axis().Direction();
+            double absDot = std::abs(dot3(n, bNorm));
+            if (absDot > 0.995) {
+                double z = (fCenter.X() - orig.X()) * bNorm.X() +
+                           (fCenter.Y() - orig.Y()) * bNorm.Y() +
+                           (fCenter.Z() - orig.Z()) * bNorm.Z();
+                if (area >= 1.0 && std::abs(std::abs(z) - halfT) > 0.25) {
+                    reasonOut = "2.5D stepped / recessed pocket floor face";
+                    return true;
+                }
+            } else if (absDot > 0.05 && area >= 0.5) {
+                reasonOut = "2.5D chamfered / sloped planar face";
+                return true;
+            }
+        } else if (stype == GeomAbs_Cylinder) {
+            gp_Dir ax = surf.Cylinder().Axis().Direction();
+            double absDot = std::abs(dot3(ax, bNorm));
+            if (absDot <= 0.985 && area >= 1.0) {
+                reasonOut = "2.5D cross-drilled / side cylindrical bore";
+                return true;
+            }
+            if (absDot > 0.985 && area >= 1.5) {
+                double zSpan = faceNormalZSpan(face);
+                if (zSpan < board.thicknessMm - 0.35) {
+                    reasonOut = "2.5D partial-depth blind bore / pocket wall";
+                    return true;
+                }
+            }
+        } else if (stype == GeomAbs_Cone || stype == GeomAbs_Sphere || stype == GeomAbs_Torus) {
+            if (area >= 0.5) {
+                reasonOut = "2.5D countersink / 3D fillet / contoured feature";
+                return true;
+            }
+        } else if (area >= 1.0) {
+            double uMid = 0.5 * (surf.FirstUParameter() + surf.LastUParameter());
+            double vMid = 0.5 * (surf.FirstVParameter() + surf.LastVParameter());
+            gp_Pnt p;
+            gp_Vec du, dv;
+            surf.D1(uMid, vMid, p, du, dv);
+            gp_Vec nVec = du.Crossed(dv);
+            double nMag = nVec.Magnitude();
+            if (nMag > 1e-9) {
+                double absDot = std::abs(dot3(gp_Dir(nVec), bNorm));
+                if (absDot > 0.08) {
+                    reasonOut = "2.5D sculpted / drafted surface";
+                    return true;
+                }
+            }
+            if (faceNormalZSpan(face) < board.thicknessMm - 0.35) {
+                reasonOut = "2.5D partial-depth contoured wall";
+                return true;
+            }
+        }
+    }
+
+    reasonOut = "Pure 2D through-thickness profile";
+    return false;
+}
+
+void BodyClassifier::classifyFabricationKind(const TopoDS_Shape& shape, BodyRecord& record) {
+    if (record.verifiedCategory == BodyCategory::Tube) {
+        record.fabKind = FabricationKind::TubePdf;
+        record.fabInclude = true;
+        record.fabReason = "Tube Drawing (A4 PDF)";
+        return;
+    }
+
+    if (record.verifiedCategory == BodyCategory::Board) {
+        record.fabInclude = true;
+        if (record.optResult.has_value() && record.optResult->valid &&
+            record.optResult->mfgModeUsed == ManufacturingMode::Pocket25D) {
+            record.fabKind = FabricationKind::Board25D;
+            record.fabReason = "2.5D Pocketed Board (Optimized)";
+            return;
+        }
+        if (record.boardInfo.has_value()) {
+            std::string reason;
+            if (detectBoardIs25D(shape, *record.boardInfo, reason)) {
+                record.fabKind = FabricationKind::Board25D;
+                record.fabReason = reason;
+            } else {
+                record.fabKind = FabricationKind::Board2D;
+                record.fabReason = (record.optResult.has_value() && record.optResult->valid)
+                                       ? "2D Through-Cut Board (Optimized)"
+                                       : reason;
+            }
+            return;
+        }
+        record.fabKind = FabricationKind::Board25D;
+        record.fabReason = "2.5D Board (fallback)";
+        return;
+    }
+
+    record.fabKind = FabricationKind::Part3D;
+    record.fabInclude = true;
+    record.fabReason = (record.verifiedCategory == BodyCategory::Shaft)
+                           ? "3D Shaft / Turned Part"
+                           : "3D Solid Part";
 }
 
 BodyMesh BodyClassifier::tessellateShape(const TopoDS_Shape& shape,
@@ -630,7 +831,7 @@ BodyMesh BodyClassifier::tessellateShape(const TopoDS_Shape& shape,
         if (tri.IsNull()) continue;
 
         gp_Trsf trsf = loc.Transformation();
-        bool reversed = (face.Orientation() == TopAbs_REVERSED);
+        bool reversed = (face.Orientation() == TopAbs_REVERSED) != trsf.IsNegative();
         int nbNodes = tri->NbNodes();
         int nbTris = tri->NbTriangles();
 
@@ -689,7 +890,18 @@ BodyMesh BodyClassifier::tessellateShape(const TopoDS_Shape& shape,
         TopoDS_Edge edge = TopoDS::Edge(eExp.Current());
         if (BRep_Tool::Degenerated(edge)) continue;
         BRepAdaptor_Curve curve(edge);
-        GCPnts_QuasiUniformDeflection sampler(curve, 0.5);
+        if (curve.GetType() == GeomAbs_Line) {
+            gp_Pnt a = curve.Value(curve.FirstParameter());
+            gp_Pnt b = curve.Value(curve.LastParameter());
+            mesh.edgeLines.push_back(static_cast<float>(a.X()));
+            mesh.edgeLines.push_back(static_cast<float>(a.Y()));
+            mesh.edgeLines.push_back(static_cast<float>(a.Z()));
+            mesh.edgeLines.push_back(static_cast<float>(b.X()));
+            mesh.edgeLines.push_back(static_cast<float>(b.Y()));
+            mesh.edgeLines.push_back(static_cast<float>(b.Z()));
+            continue;
+        }
+        GCPnts_QuasiUniformDeflection sampler(curve, 0.75);
         if (sampler.IsDone() && sampler.NbPoints() >= 2) {
             int n = sampler.NbPoints();
             for (int k = 1; k < n; ++k) {

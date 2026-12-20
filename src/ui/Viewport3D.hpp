@@ -2,6 +2,7 @@
 
 #include "core/Types.hpp"
 #include <glm/glm.hpp>
+#include <string>
 #include <vector>
 
 namespace bto {
@@ -23,7 +24,16 @@ public:
                         int height,
                         const std::vector<BodyRecord>& bodies,
                         int selectedBodyId,
-                        bool showEdges);
+                        bool showEdges,
+                        const std::string& sourceFileFilter = {});
+
+    // Renders/caches an isometric 3D preview thumbnail for a given sourceFileFilter (empty = all parts)
+    unsigned int getPartThumbnail(const std::string& sourceFileFilter,
+                                  int width,
+                                  int height,
+                                  const std::vector<BodyRecord>& bodies,
+                                  bool showEdges);
+    void clearThumbnails();
 
     // Camera interaction helpers
     void orbit(float dx, float dy);
@@ -35,7 +45,8 @@ public:
                  float localY,
                  int viewW,
                  int viewH,
-                 const std::vector<BodyRecord>& bodies) const;
+                 const std::vector<BodyRecord>& bodies,
+                 const std::string& sourceFileFilter = {}) const;
 
 private:
     struct GpuMesh {
@@ -69,6 +80,18 @@ private:
 
     unsigned int solidProg_ = 0;
     unsigned int lineProg_ = 0;
+
+    struct PartThumb {
+        std::string sourceKey;
+        unsigned int texId = 0;
+        int width = 0;
+        int height = 0;
+    };
+    unsigned int thumbFbo_ = 0;
+    unsigned int thumbDepthRbo_ = 0;
+    int thumbRboW_ = 0;
+    int thumbRboH_ = 0;
+    std::vector<PartThumb> partThumbs_;
 
     std::vector<GpuMesh> gpuMeshes_;
 

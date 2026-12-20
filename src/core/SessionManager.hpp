@@ -22,7 +22,10 @@ public:
     // Exports category-grouped copies / symlinks inside sessionDir/by_category/ for quick inspection
     static bool syncCategoryFolders(const SessionManifest& manifest, std::string& errorOut);
 
-    // Computes the safe non-destructive output directory next to the original source file (Step 4)
+    // Unified single root export folder next to the source CAD file(s): <source_dir>/MechKit_Export
+    static std::filesystem::path getExportRootForSource(const std::filesystem::path& sourceFile);
+
+    // Computes per-part subfolder inside MechKit_Export/<part_name>/
     static std::filesystem::path getOutputDirForSource(const std::filesystem::path& sourceFile);
 
     static std::string makeSafeFilename(const std::string& raw);

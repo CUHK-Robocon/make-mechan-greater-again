@@ -26,6 +26,14 @@ enum class BodyCategory {
     Other = 3
 };
 
+enum class FabricationKind {
+    Board2D  = 0, // Pure 2D flat profile -> STEP + DXF
+    Board25D = 1, // 2.5D pocketed/stepped/chamfered board -> STEP + STL
+    Part3D   = 2, // 3D solid part (Shaft / Other) -> STEP + STL
+    TubePdf  = 3, // Tube -> A4 engineering drawing PDF
+    TubeSkip = 4  // Excluded from fabrication export
+};
+
 inline const char* categoryToString(BodyCategory c) {
     switch (c) {
         case BodyCategory::Board: return "board";
@@ -221,6 +229,8 @@ struct SymmetryAxis2D {
     Vec2 origin{};
     Vec2 dir{0.0, 1.0}; // unit direction along symmetry line
     double errorMm = 0.0;
+    bool isCircular = false; // true when outer contour has circular/infinite symmetry
+    int detectedRotOrder = 1; // 1 = reflection only, >=2 = discrete N-fold rotational order, 0 = circular (infinite)
 };
 
 struct TopOptConfig {
@@ -247,6 +257,9 @@ struct TopOptConfig {
     bool trussMergeLowStress = false;
     bool trussUniformSliverMerge = true;
     bool enforceSymmetry = true;
+    bool useRotationalSymmetry = false;
+    int rotationalSymmetryLines = 6; // N-fold radial symmetry lines (2..12) when rotational symmetry is active
+    double rotationalAngleDeg = 0.0;
     bool useCustomSymmetry = false;
     SymmetryAxis2D customSymmetryAxis;
     bool mirrorPocketEdits = true;
@@ -296,6 +309,7 @@ enum CellState : uint8_t {
 struct TrussPocketCell {
     std::vector<Vec2> rawPoly; // un-filleted cell boundary (in board UV mm, CCW)
     int mirrorTwinIdx = -1;    // index of symmetric twin pocket if symmetry is active
+    int symGroupId = -1;       // shared group ID across all rotational/mirror twins
     bool enabled = true;
 };
 
@@ -350,6 +364,8 @@ struct BodyRecord {
     std::string name;
     std::string material;
     std::string stepFile; // relative path inside sessionDir (e.g. "bodies/body_001.step")
+    std::string sourceFilePath; // full path of the CAD file this body came from
+    std::string sourcePartName; // stem / part name of the source CAD file
 
     BodyCategory predictedCategory = BodyCategory::Other;
     double confidence = 0.0;
@@ -359,6 +375,10 @@ struct BodyRecord {
     bool userVerified = false;
     bool optimizeTarget = false;
     bool visible = true;
+
+    FabricationKind fabKind = FabricationKind::Part3D;
+    bool fabInclude = true;
+    std::string fabReason;
 
     double volumeMm3 = 0.0;
     double surfaceAreaMm2 = 0.0;
@@ -380,6 +400,7 @@ struct SessionManifest {
     int schemaVersion = 1;
     std::string sessionId;
     std::string sourceFilePath;
+    std::vector<std::string> sourceFilePaths; // all imported source CAD files (size >= 1)
     std::string sourcePartName;
     std::string sessionDir;
     std::string createdAt;

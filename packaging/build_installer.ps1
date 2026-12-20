@@ -6,7 +6,7 @@
 
 $ErrorActionPreference = "Stop"
 
-$AppName     = "Tunpo"
+$AppName     = "MechKit"
 $RootDir     = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $VersionFile = Join-Path $RootDir "VERSION"
 
@@ -39,7 +39,7 @@ $DistDir    = Join-Path $RootDir "dist"
 $StageDir   = Join-Path $DistDir "$AppName-$AppVersion-win64"
 $SetupExe   = Join-Path $DistDir "$AppName-$AppVersion-win64-setup.exe"
 $ZipFile    = Join-Path $DistDir "$AppName-$AppVersion-win64-portable.zip"
-$IconPath   = Join-Path $RootDir "resources\tunpo.ico"
+$IconPath   = Join-Path $RootDir "resources\mechkit.ico"
 $MsysBin    = "C:\msys64\ucrt64\bin"
 $MsysUsrBin = "C:\msys64\usr\bin"
 
@@ -61,75 +61,41 @@ if (-not (Test-Path $Makensis)) {
 }
 Write-Host "[1/6] NSIS ready: $Makensis" -ForegroundColor Green
 
-# 2. Generate a crisp geometric Tunpo application icon (resources\tunpo.ico)
-Write-Host "`n[2/6] Generating $AppName application icon..." -ForegroundColor Yellow
+# 2. Build resources\mechkit.ico from the checked-in master artwork (resources\mechkit_icon.png)
+Write-Host "`n[2/6] Building $AppName application icon from resources\mechkit_icon.png..." -ForegroundColor Yellow
 Add-Type -AssemblyName System.Drawing
 
-function New-TunpoPngBytes([int]$Size) {
-    $bmp = New-Object System.Drawing.Bitmap($Size, $Size)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $g.Clear([System.Drawing.Color]::Transparent)
-
-    $pad = [float]($Size * 0.06)
-    $w = [float]($Size - 2 * $pad)
-    $r = [float]($Size * 0.18)
-
-    # Rounded dark navy plate background
-    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $path.AddArc($pad, $pad, $r, $r, 180, 90)
-    $path.AddArc($pad + $w - $r, $pad, $r, $r, 270, 90)
-    $path.AddArc($pad + $w - $r, $pad + $w - $r, $r, $r, 0, 90)
-    $path.AddArc($pad, $pad + $w - $r, $r, $r, 90, 90)
-    $path.CloseFigure()
-
-    $bgBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
-        (New-Object System.Drawing.PointF(0, 0)),
-        (New-Object System.Drawing.PointF($Size, $Size)),
-        [System.Drawing.Color]::FromArgb(255, 22, 34, 52),
-        [System.Drawing.Color]::FromArgb(255, 14, 20, 30)
-    )
-    $g.FillPath($bgBrush, $path)
-
-    $borderPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 58, 165, 255), [Math]::Max(1.5, $Size * 0.04))
-    $g.DrawPath($borderPen, $path)
-
-    # Geometric truss triangle + center bore emblem
-    $trussPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 0, 230, 255), [Math]::Max(1.5, $Size * 0.055))
-    $pTop = New-Object System.Drawing.PointF(($Size * 0.50), ($Size * 0.20))
-    $pBL  = New-Object System.Drawing.PointF(($Size * 0.22), ($Size * 0.76))
-    $pBR  = New-Object System.Drawing.PointF(($Size * 0.78), ($Size * 0.76))
-    $pMid = New-Object System.Drawing.PointF(($Size * 0.50), ($Size * 0.56))
-    $g.DrawPolygon($trussPen, @($pTop, $pBR, $pBL))
-    $ribPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 75, 220, 140), [Math]::Max(1.2, $Size * 0.038))
-    $g.DrawLine($ribPen, $pTop, $pMid)
-    $g.DrawLine($ribPen, $pBL,  $pMid)
-    $g.DrawLine($ribPen, $pBR,  $pMid)
-
-    # Mounting hole nodes
-    $nodeBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 245, 250, 255))
-    $nr = [float]($Size * 0.065)
-    foreach ($pt in @($pTop, $pBL, $pBR)) {
-        $g.FillEllipse($nodeBrush, $pt.X - $nr, $pt.Y - $nr, 2 * $nr, 2 * $nr)
-    }
-    # Center cutout circle
-    $cr = [float]($Size * 0.095)
-    $holeBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 16, 24, 36))
-    $g.FillEllipse($holeBrush, $pMid.X - $cr, $pMid.Y - $cr, 2 * $cr, 2 * $cr)
-    $g.DrawEllipse($trussPen,  $pMid.X - $cr, $pMid.Y - $cr, 2 * $cr, 2 * $cr)
-
-    $ms = New-Object System.IO.MemoryStream
-    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-    $bytes = $ms.ToArray()
-    $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
-    return ,$bytes
+$MasterIconPng = Join-Path $RootDir "resources\mechkit_icon.png"
+if (-not (Test-Path $MasterIconPng)) {
+    throw "Missing master icon artwork: $MasterIconPng"
 }
 
-New-Item -ItemType Directory -Force -Path (Split-Path $IconPath) | Out-Null
-$sizes = @(16, 32, 48, 256)
+$srcImg = [System.Drawing.Bitmap]::FromFile($MasterIconPng)
+$sizes = @(16, 32, 48, 64, 256)
 $pngList = @()
-foreach ($sz in $sizes) { $pngList += ,(New-TunpoPngBytes $sz) }
+foreach ($sz in $sizes) {
+    $bmp = New-Object System.Drawing.Bitmap($sz, $sz, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+    $g.Clear([System.Drawing.Color]::Transparent)
+    # Trim the 2% outer margin on tiny sizes (16/32px) so the silhouette stays crisp on the taskbar
+    if ($sz -le 32) {
+        $srcCrop = New-Object System.Drawing.Rectangle(10, 10, ($srcImg.Width - 20), ($srcImg.Height - 20))
+        $g.DrawImage($srcImg, (New-Object System.Drawing.Rectangle(0, 0, $sz, $sz)), $srcCrop, [System.Drawing.GraphicsUnit]::Pixel)
+    } else {
+        $g.DrawImage($srcImg, 0, 0, $sz, $sz)
+    }
+    $ms = New-Object System.IO.MemoryStream
+    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+    $pngList += ,($ms.ToArray())
+    $ms.Dispose(); $g.Dispose(); $bmp.Dispose()
+}
+$srcImg.Dispose()
 
+New-Item -ItemType Directory -Force -Path (Split-Path $IconPath) | Out-Null
 $fs = [System.IO.File]::Create($IconPath)
 $bw = New-Object System.IO.BinaryWriter($fs)
 $bw.Write([uint16]0) # reserved
@@ -156,7 +122,7 @@ foreach ($b in $pngList) { $bw.Write($b) }
 $bw.Close(); $fs.Close()
 Write-Host "  Icon written: $IconPath" -ForegroundColor Green
 
-# 3. Clean Release Build of Tunpo.exe & tunpo_cli.exe
+# 3. Clean Release Build of MechKit.exe & mechkit_cli.exe
 Write-Host "`n[3/6] Configuring and compiling $AppName v$AppVersion (Release)..." -ForegroundColor Yellow
 $env:PATH = "$MsysBin;$env:PATH"
 
@@ -176,10 +142,10 @@ if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
 & (Join-Path $MsysBin "cmake.exe") --build $BuildDir -j 8
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed." }
 
-$GuiExe = Join-Path $BuildDir "Tunpo.exe"
-$CliExe = Join-Path $BuildDir "tunpo_cli.exe"
+$GuiExe = Join-Path $BuildDir "MechKit.exe"
+$CliExe = Join-Path $BuildDir "mechkit_cli.exe"
 if (-not (Test-Path $GuiExe)) { throw "Missing built executable: $GuiExe" }
-Write-Host "  Built Tunpo.exe & tunpo_cli.exe successfully." -ForegroundColor Green
+Write-Host "  Built MechKit.exe & mechkit_cli.exe successfully." -ForegroundColor Green
 
 # 4. Stage Standalone Folder + Bundle All Required Runtime DLLs
 Write-Host "`n[4/6] Staging standalone directory and bundling runtime DLLs..." -ForegroundColor Yellow
@@ -189,7 +155,7 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 Copy-Item $GuiExe $StageDir
 Copy-Item $CliExe $StageDir
 
-# Discover every MSYS2 UCRT64 DLL transitively referenced by Tunpo.exe and tunpo_cli.exe
+# Discover every MSYS2 UCRT64 DLL transitively referenced by MechKit.exe and mechkit_cli.exe
 $LddExe = Join-Path $MsysUsrBin "ldd.exe"
 $dllSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
 
@@ -213,22 +179,19 @@ Write-Host "  Bundled $($dllSet.Count) runtime DLLs into $StageDir" -ForegroundC
 
 # Write user README inside install folder
 @"
-Tunpo v$AppVersion — Board Parts Topology Optimization
+MechKit v$AppVersion — CAD Automation & Fabrication Suite
 ======================================================
 
 Quick Start:
-  1. Launch Tunpo.exe (from Desktop or Start Menu).
-  2. Click 'Open .SLDPRT / .STEP...' to extract and classify bodies (Board / Tube / Shaft / Other).
-  3. Verify categories in the 3D viewport and click 'Confirm & Go to Step 3 ->'.
-  4. Adjust clearances, min cutout radius, symmetry axis, custom hole connections,
-     and combine/cancel individual remove areas as desired.
-  5. Click 'Step 4: Export' to save dxf/, step/, sldprt/, and report.html
-     next to your original part file.
+  1. Launch MechKit.exe (from Desktop or Start Menu).
+  2. Click 'Import .SLDPRT / .SLDASM / .STEP...' to load and classify bodies (Board / Tube / Shaft / Other).
+  3. Inspect/hide bodies in the 3D viewport, then choose Board TopOpt or Auto-Fabricate.
+  4. Export Optimized .SLDPRT, STEP, DXF, STL, and A4 Tube PDF drawings into MechKit_Export/<part>/.
 
 Note:
-  - Direct .SLDPRT reading and native SolidWorks Cut-Extrude export require
+  - Direct .SLDPRT/.SLDASM reading and native SolidWorks Cut-Extrude export require
     SolidWorks to be installed on the Windows machine.
-  - .STEP import and .DXF / .STEP export work standalone without SolidWorks.
+  - .STEP import and .DXF / .STEP / .STL / .PDF export work standalone without SolidWorks.
 "@ | Set-Content -Path (Join-Path $StageDir "README.txt") -Encoding UTF8
 
 # 5. Isolated Standalone Verification (strip MSYS2 from PATH to verify zero missing DLLs!)
@@ -236,12 +199,16 @@ Write-Host "`n[5/6] Running isolated standalone verification (no MSYS2 on PATH).
 $savedPath = $env:PATH
 try {
     $env:PATH = "C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem"
-    & (Join-Path $StageDir "tunpo_cli.exe") --self-test
+    & (Join-Path $StageDir "mechkit_cli.exe") --self-test
     if ($LASTEXITCODE -ne 0) { throw "Standalone self-test failed (exit $LASTEXITCODE)!" }
-    & (Join-Path $StageDir "tunpo_cli.exe") --test-opt
+    & (Join-Path $StageDir "mechkit_cli.exe") --test-opt
     if ($LASTEXITCODE -ne 0) { throw "Standalone optimization benchmark failed (exit $LASTEXITCODE)!" }
-    & (Join-Path $StageDir "tunpo_cli.exe") --test-export
+    & (Join-Path $StageDir "mechkit_cli.exe") --test-export
     if ($LASTEXITCODE -ne 0) { throw "Standalone export test failed (exit $LASTEXITCODE)!" }
+    & (Join-Path $StageDir "mechkit_cli.exe") --test-tube-pdf
+    if ($LASTEXITCODE -ne 0) { throw "Standalone tube PDF test failed (exit $LASTEXITCODE)!" }
+    & (Join-Path $StageDir "mechkit_cli.exe") --test-import-merge
+    if ($LASTEXITCODE -ne 0) { throw "Standalone import merge test failed (exit $LASTEXITCODE)!" }
     Write-Host "  Isolated standalone tests PASSED with zero missing DLLs!" -ForegroundColor Green
 } finally {
     $env:PATH = $savedPath
@@ -249,7 +216,7 @@ try {
 
 # 6. Build NSIS Setup Installer (.exe) + Portable ZIP (.zip) + Release Manifest
 Write-Host "`n[6/6] Building NSIS installer & portable ZIP..." -ForegroundColor Yellow
-$NsiScript = Join-Path $PSScriptRoot "tunpo.nsi"
+$NsiScript = Join-Path $PSScriptRoot "mechkit.nsi"
 if (Test-Path $SetupExe) { Remove-Item -Force $SetupExe }
 if (Test-Path $ZipFile)  { Remove-Item -Force $ZipFile }
 
@@ -274,7 +241,7 @@ $setupSizeMB = [Math]::Round((Get-Item $SetupExe).Length / 1MB, 1)
 $zipSizeMB   = [Math]::Round((Get-Item $ZipFile).Length / 1MB, 1)
 
 Write-Host "`n============================================================" -ForegroundColor Green
-Write-Host "  Tunpo v$AppVersion Packaging Complete!" -ForegroundColor Green
+Write-Host "  MechKit v$AppVersion Packaging Complete!" -ForegroundColor Green
 Write-Host "  Installer : $SetupExe ($setupSizeMB MB)" -ForegroundColor Green
 Write-Host "  Portable  : $ZipFile ($zipSizeMB MB)" -ForegroundColor Green
 Write-Host "  Manifest  : $ManifestPath (SHA256: $setupHash)" -ForegroundColor Green

@@ -18,6 +18,7 @@ enum class IconId {
 
     // Function Switcher (f1, f2, ...)
     FuncBoardTopOpt,
+    FuncFabricate,
     FuncSlotFuture,
 
     // Workflow Steps (inside f1: Board TopOpt)
@@ -53,7 +54,9 @@ enum class IconId {
     LayoutIsogrid,
     LayoutSimp,
     AutoSync,
-    SyncNow
+    SyncNow,
+    Reload,
+    Remove
 };
 
 // Draws a crisp multi-color CAD vector icon centered at `center` inside a `sizePx x sizePx` box.

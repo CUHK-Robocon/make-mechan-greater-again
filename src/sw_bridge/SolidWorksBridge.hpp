@@ -54,20 +54,21 @@ public:
     // Returns installed/running SolidWorks major year (e.g. 2026), 1 if unversioned generic ProgID, or 0 if unavailable
     static int detectInstalledSolidWorksYear();
 
-    // Closes any hidden background SolidWorks instance that Tunpo launched (never closes user-opened sessions)
+    // Closes any hidden background SolidWorks instance that MechKit launched (never closes user-opened sessions)
     static void shutdownBackgroundInstance();
 
     // Connects to running SolidWorks (or launches headless/background instance),
-    // opens the .SLDPRT read-only, collects body names/materials/bounding boxes,
+    // opens the .SLDPRT or .SLDASM read-only, collects body/component names, materials, and bounding boxes,
     // and exports a STEP AP214 copy into outputStepPath without modifying the original file.
     static bool exportPartToStep(const std::filesystem::path& sldprtPath,
                                  const std::filesystem::path& outputStepPath,
                                  SwExportResult& resultOut,
                                  std::string& errorOut);
 
-    // Step 4: Copies originalSldprtPath -> outputSldprtPath (never modifying the original),
-    // opens the copy in SolidWorks via COM, sketches every active cutout loop onto each
-    // optimized board's planar face, applies a body-scoped Through-All / Blind Cut-Extrude, and saves.
+    // Step 4: Copies originalSldprtPath -> outputSldprtPath (or converts .SLDASM -> multi-body .SLDPRT
+    // via SolidWorks SaveAs3 without modifying the original), opens the copy in SolidWorks via COM,
+    // sketches every active cutout loop onto each optimized board's planar face, applies a body-scoped
+    // Through-All / Blind Cut-Extrude, and saves.
     // Optionally exports a previous-version .SLDPRT copy and universal Parasolid (.x_t).
     static bool exportOptimizedSldprt(const std::filesystem::path& originalSldprtPath,
                                       const std::filesystem::path& outputSldprtPath,

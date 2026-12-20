@@ -2,7 +2,7 @@
 setlocal
 set /p CUR_VER=<"%~dp0VERSION"
 echo ============================================================
-echo   Tunpo Release & Version Updater (Current: %CUR_VER%)
+echo   MechKit Release & Version Updater (Current: %CUR_VER%)
 echo ============================================================
 echo.
 echo Choose an update action:

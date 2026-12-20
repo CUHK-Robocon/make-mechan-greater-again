@@ -102,8 +102,43 @@ std::vector<Vec2> chaikinSmoothClosed(const std::vector<Vec2>& poly, int passes)
     return cur;
 }
 
+// Uniform arc-length resampling on closed 2D loop so Taubin/Chaikin smoothing
+// distributes curvature cleanly across staircased pixels
+std::vector<Vec2> resampleClosedUniform(const std::vector<Vec2>& poly, double stepMm) {
+    const size_t n = poly.size();
+    if (n < 3 || stepMm <= 1e-6) return poly;
+
+    double totalLen = 0.0;
+    std::vector<double> cum(n + 1, 0.0);
+    for (size_t i = 0; i < n; ++i) {
+        const Vec2& a = poly[i];
+        const Vec2& b = poly[(i + 1) % n];
+        totalLen += std::hypot(b.x - a.x, b.y - a.y);
+        cum[i + 1] = totalLen;
+    }
+    if (totalLen < 1e-6) return poly;
+
+    size_t targetCount = std::clamp(static_cast<size_t>(std::lround(totalLen / stepMm)),
+                                    size_t(12), size_t(480));
+    std::vector<Vec2> out;
+    out.reserve(targetCount);
+    size_t seg = 0;
+    for (size_t k = 0; k < targetCount; ++k) {
+        double target = (static_cast<double>(k) / static_cast<double>(targetCount)) * totalLen;
+        while (seg + 1 < n && cum[seg + 1] < target) {
+            seg++;
+        }
+        double segLen = cum[seg + 1] - cum[seg];
+        double t = (segLen > 1e-9) ? std::clamp((target - cum[seg]) / segLen, 0.0, 1.0) : 0.0;
+        const Vec2& a = poly[seg];
+        const Vec2& b = poly[(seg + 1) % n];
+        out.push_back({a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)});
+    }
+    return out;
+}
+
 // Laplacian shrinkage-compensated (Taubin) smoothing on closed 2D loop
-std::vector<Vec2> taubinSmoothClosed(const std::vector<Vec2>& poly, int iters, double lambda = 0.35, double mu = -0.36) {
+std::vector<Vec2> taubinSmoothClosed(const std::vector<Vec2>& poly, int iters, double lambda = 0.36, double mu = -0.375) {
     std::vector<Vec2> cur = poly;
     const size_t n = cur.size();
     if (n < 4) return cur;
@@ -216,10 +251,10 @@ std::vector<std::vector<Vec2>> ContourExtractor::extractCutouts(int nx,
         }
     }
 
-    // Mild 3x3 smoothing pass while clamping non-design cells strictly to 0.0
+    // Gaussian 3x3 smoothing passes while clamping non-design cells strictly to 0.0
     // so cutouts never invade Keep-In rings or outside boundaries
     std::vector<double> smoothed = field;
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 4; ++pass) {
         for (int y = 1; y + 1 < ny; ++y) {
             for (int x = 1; x + 1 < nx; ++x) {
                 size_t idx = static_cast<size_t>(y * nx + x);
@@ -305,7 +340,7 @@ std::vector<std::vector<Vec2>> ContourExtractor::extractCutouts(int nx,
 
     std::vector<uint8_t> visited(segs.size(), 0);
     const double minAreaMm2 = std::max(8.0, 3.14159 * cncToolRadiusMm * cncToolRadiusMm * 1.2);
-    const int chaikinPasses = (cncToolRadiusMm >= 1.5) ? 2 : 1;
+    const double resampleStepMm = std::clamp(0.45 * cellSizeMm, 0.45, 1.0);
 
     for (size_t i = 0; i < segs.size(); ++i) {
         if (visited[i]) continue;
@@ -343,10 +378,12 @@ std::vector<std::vector<Vec2>> ContourExtractor::extractCutouts(int nx,
         if (area < minAreaMm2) continue;
 
         // Smooth pixel staircase into CNC-friendly closed spline polyline
-        auto smooth1 = taubinSmoothClosed(loop, 4);
-        auto simp = simplifyClosedPolygon(smooth1, std::max(0.25, 0.25 * cellSizeMm));
-        if (simp.size() < 3) continue;
-        auto finalLoop = chaikinSmoothClosed(simp, chaikinPasses);
+        auto uniform = resampleClosedUniform(loop, resampleStepMm);
+        auto smooth1 = taubinSmoothClosed(uniform, 10, 0.36, -0.375);
+        int cPasses = (smooth1.size() >= 8) ? 3 : 2;
+        auto smooth2 = chaikinSmoothClosed(smooth1, cPasses);
+        auto finalLoop = simplifyClosedPolygon(smooth2, 0.035);
+        if (finalLoop.size() < 3) continue;
         // Ensure CCW orientation
         if (polygonSignedArea(finalLoop) < 0.0) {
             std::reverse(finalLoop.begin(), finalLoop.end());

@@ -1,4 +1,5 @@
 #include "ui/UiIcons.hpp"
+#include "core/I18n.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -242,6 +243,27 @@ void drawVectorIcon(ImDrawList* dl, IconId id, ImVec2 c, float sizePx, bool disa
             dl->AddCircleFilled(ImVec2(c.x - r * 0.56f, c.y - r * 0.48f), hr, amber, 12);
             dl->AddCircleFilled(ImVec2(c.x + r * 0.54f, c.y - r * 0.48f), hr, amber, 12);
             dl->AddCircleFilled(ImVec2(c.x - r * 0.56f, c.y + r * 0.54f), hr, amber, 12);
+            break;
+        }
+        case IconId::FuncFabricate: {
+            // Fabrication output: flat cyan 2D sheet + isometric 3D solid + green export arrow
+            ImVec2 sh[4] = {
+                ImVec2(c.x - r * 0.88f, c.y - r * 0.62f),
+                ImVec2(c.x - r * 0.02f, c.y - r * 0.62f),
+                ImVec2(c.x - r * 0.02f, c.y + r * 0.56f),
+                ImVec2(c.x - r * 0.88f, c.y + r * 0.56f)
+            };
+            dl->AddRectFilled(sh[0], sh[2], blueF, 1.5f);
+            dl->AddRect(sh[0], sh[2], cyan, 1.5f, 0, tThin);
+            dl->AddCircle(ImVec2(c.x - r * 0.45f, c.y - r * 0.03f), std::max(1.8f, r * 0.18f), cyan, 12, tThin);
+            drawIsometricBox(dl, ImVec2(c.x + r * 0.36f, c.y + r * 0.22f), r * 0.46f, tThin,
+                             white, amberF, rgba(190, 125, 32, 150, disabled), rgba(150, 90, 22, 150, disabled));
+            ImVec2 aStart(c.x + r * 0.08f, c.y - r * 0.22f);
+            ImVec2 aEnd(c.x + r * 0.88f, c.y - r * 0.82f);
+            dl->AddLine(aStart, aEnd, green, t * 1.15f);
+            ImVec2 dVec(aEnd.x - aStart.x, aEnd.y - aStart.y);
+            float dLen = std::max(1e-4f, std::sqrt(dVec.x * dVec.x + dVec.y * dVec.y));
+            drawArrowHead(dl, aEnd, ImVec2(dVec.x / dLen, dVec.y / dLen), r * 0.44f, r * 0.28f, green);
             break;
         }
         case IconId::FuncSlotFuture: {
@@ -616,6 +638,20 @@ void drawVectorIcon(ImDrawList* dl, IconId id, ImVec2 c, float sizePx, bool disa
                           ImVec2(0.0f, -1.0f), r * 0.36f, r * 0.25f, cyan);
             break;
         }
+        case IconId::Reload: {
+            const float ar = r * 0.64f;
+            dl->PathArcTo(c, ar, -0.55f, 4.35f, 20);
+            dl->PathStroke(blue, ImDrawFlags_None, t);
+            ImVec2 tip(c.x + std::cos(-0.55f) * ar, c.y + std::sin(-0.55f) * ar);
+            drawArrowHead(dl, tip, ImVec2(0.55f, 0.84f), r * 0.44f, r * 0.28f, blue);
+            break;
+        }
+        case IconId::Remove: {
+            const float d = r * 0.56f;
+            dl->AddLine(ImVec2(c.x - d, c.y - d), ImVec2(c.x + d, c.y + d), red, t * 1.1f);
+            dl->AddLine(ImVec2(c.x + d, c.y - d), ImVec2(c.x - d, c.y + d), red, t * 1.1f);
+            break;
+        }
     }
 }
 
@@ -832,31 +868,31 @@ ParamDefaultAction paramDefaultMenu(const char* paramId,
     dl->AddCircleFilled(ImVec2(cx, cy + dotGap), dotR, dotCol, 10);
 
     if (hovered && !popupOpen) {
-        char tip[256];
+        char tip[384];
         if (hasUserDefault && userDefaultSummary && userDefaultSummary[0]) {
             std::snprintf(tip, sizeof(tip),
-                          "User Default: %s\nClick or right-click to update or reset.",
+                          tr("User Default: %s\nClick or right-click to update or reset."),
                           userDefaultSummary);
         } else if (systemDefaultSummary && systemDefaultSummary[0]) {
             std::snprintf(tip, sizeof(tip),
-                          "System Default: %s\nClick or right-click to save current value as User Default.",
+                          tr("System Default: %s\nClick or right-click to save current value as User Default."),
                           systemDefaultSummary);
         } else {
             std::snprintf(tip, sizeof(tip),
-                          "Click or right-click to Save as User Default or Reset.");
+                          "%s", tr("Click or right-click to Save as User Default or Reset."));
         }
-        showRichTooltip(displayName ? displayName : "Parameter Defaults", "Click", tip);
+        showRichTooltip(displayName ? displayName : tr("Parameter Defaults"), tr("Click"), tip);
     }
 
     ParamDefaultAction action = ParamDefaultAction::None;
     if (ImGui::BeginPopup("##pdef_menu")) {
-        if (ImGui::MenuItem("Save as User Default")) {
+        if (ImGui::MenuItem((std::string(tr("Save as User Default")) + "###pdef_save").c_str())) {
             action = ParamDefaultAction::SaveAsUserDefault;
         }
-        if (ImGui::MenuItem("Reset to User Default", userDefaultSummary, false, hasUserDefault)) {
+        if (ImGui::MenuItem((std::string(tr("Reset to User Default")) + "###pdef_ru").c_str(), userDefaultSummary, false, hasUserDefault)) {
             action = ParamDefaultAction::ResetToUserDefault;
         }
-        if (ImGui::MenuItem("Reset to System Default", systemDefaultSummary)) {
+        if (ImGui::MenuItem((std::string(tr("Reset to System Default")) + "###pdef_rs").c_str(), systemDefaultSummary)) {
             action = ParamDefaultAction::ResetToSystemDefault;
         }
         ImGui::EndPopup();

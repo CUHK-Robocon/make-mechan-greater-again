@@ -17,6 +17,7 @@
 #include <BRep_Tool.hxx>
 #include <GCPnts_QuasiUniformDeflection.hxx>
 #include <GProp_GProps.hxx>
+#include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_JoinType.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <TopExp_Explorer.hxx>
@@ -92,6 +93,24 @@ Vec2 projectPointOntoAxis(const Vec2& p, const SymmetryAxis2D& ax) {
     double ny =  ax.dir.x;
     double sd = (p.x - ax.origin.x) * nx + (p.y - ax.origin.y) * ny;
     return {p.x - sd * nx, p.y - sd * ny};
+}
+
+Vec2 rotatePointAround(const Vec2& p, const Vec2& center, double cosA, double sinA) {
+    double dx = p.x - center.x;
+    double dy = p.y - center.y;
+    return {center.x + dx * cosA - dy * sinA,
+            center.y + dx * sinA + dy * cosA};
+}
+
+std::vector<Vec2> rotatePolygonAround(const std::vector<Vec2>& poly, const Vec2& center, double angleRad) {
+    double c = std::cos(angleRad);
+    double s = std::sin(angleRad);
+    std::vector<Vec2> out;
+    out.reserve(poly.size());
+    for (const auto& p : poly) {
+        out.push_back(rotatePointAround(p, center, c, s));
+    }
+    return out;
 }
 
 std::vector<Vec2> reflectPolygonAcrossAxis(const std::vector<Vec2>& poly, const SymmetryAxis2D& ax) {
@@ -270,7 +289,7 @@ std::vector<Vec2> applyMinRadiusOpeningConvex(const std::vector<Vec2>& poly,
         while (da < 0.0) da += 2.0 * kPi;
         while (da >= 2.0 * kPi) da -= 2.0 * kPi;
 
-        int segs = std::max(2, static_cast<int>(std::ceil(da / (kPi / 12.0))));
+        int segs = std::max(4, static_cast<int>(std::ceil(da / (kPi / 30.0))));
         for (int s = 0; s <= segs; ++s) {
             double ang = a1 + da * (static_cast<double>(s) / static_cast<double>(segs));
             Vec2 pt{v.x + minRadiusMm * std::cos(ang), v.y + minRadiusMm * std::sin(ang)};
@@ -325,9 +344,22 @@ std::vector<Vec2> sampleOcctWire2D(const TopoDS_Wire& wire) {
         TopoDS_Edge edge = exp.Current();
         if (BRep_Tool::Degenerated(edge)) continue;
         BRepAdaptor_Curve curve(edge);
-        GCPnts_QuasiUniformDeflection sampler(curve, 0.15);
+        GCPnts_QuasiUniformDeflection sampler(curve, 0.025);
         bool reversed = (edge.Orientation() == TopAbs_REVERSED);
-        if (sampler.IsDone() && sampler.NbPoints() >= 2) {
+        bool isCurved = (curve.GetType() != GeomAbs_Line);
+        if (isCurved && (!sampler.IsDone() || sampler.NbPoints() < 10)) {
+            int n = 10;
+            double u0 = curve.FirstParameter();
+            double u1 = curve.LastParameter();
+            for (int k = 0; k < n; ++k) {
+                double t = static_cast<double>(k) / static_cast<double>(n);
+                double u = reversed ? (u1 - t * (u1 - u0)) : (u0 + t * (u1 - u0));
+                gp_Pnt p = curve.Value(u);
+                if (pts.empty() || std::hypot(pts.back().x - p.X(), pts.back().y - p.Y()) > 1e-3) {
+                    pts.push_back({p.X(), p.Y()});
+                }
+            }
+        } else if (sampler.IsDone() && sampler.NbPoints() >= 2) {
             int n = sampler.NbPoints();
             for (int k = 1; k < n; ++k) {
                 int idx = reversed ? (n - k + 1) : k;
@@ -337,6 +369,29 @@ std::vector<Vec2> sampleOcctWire2D(const TopoDS_Wire& wire) {
                 }
             }
         }
+    }
+    // Gentle collinear deduplication along straight segments without flattening curves
+    if (pts.size() >= 6) {
+        std::vector<Vec2> filtered;
+        filtered.reserve(pts.size());
+        const size_t n = pts.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (filtered.empty()) {
+                filtered.push_back(pts[i]);
+                continue;
+            }
+            const Vec2& a = filtered.back();
+            const Vec2& b = pts[i];
+            const Vec2& c = pts[(i + 1) % n];
+            double vx = c.x - a.x, vy = c.y - a.y;
+            double l = std::hypot(vx, vy);
+            if (l > 1e-6) {
+                double err = std::abs((b.x - a.x) * vy - (b.y - a.y) * vx) / l;
+                if (err < 0.015) continue;
+            }
+            filtered.push_back(b);
+        }
+        if (filtered.size() >= 3) pts = std::move(filtered);
     }
     if (pts.size() >= 3 && polygonSignedArea(pts) < 0.0) {
         std::reverse(pts.begin(), pts.end());
@@ -967,10 +1022,113 @@ SymmetryAxis2D TrussOptimizer::detectSymmetryAxis(const BoardGeometryInfo& board
 
     double maxDim = std::max(board.widthMm, board.heightMm);
     double acceptTol = std::max(2.5, 0.038 * maxDim);
-    best.origin = bestOrig;
-    best.dir = {std::cos(bestAng), std::sin(bestAng)};
-    best.errorMm = bestScore;
-    best.valid = (bestScore <= acceptTol);
+
+    // Check circularity & N-fold rotational symmetry around contour center (or concentric large bore)
+    Vec2 rotCenter = pivots.front();
+    for (const auto& h : board.holes) {
+        if (h.radiusMm > 10.0 && dist2(h.center2d, rotCenter) <= std::max(2.0, 0.03 * maxDim)) {
+            rotCenter = h.center2d;
+            break;
+        }
+    }
+
+    double rMean = 0.0;
+    for (const auto& p : samples) rMean += dist2(p, rotCenter);
+    rMean /= static_cast<double>(std::max<size_t>(1, samples.size()));
+    double maxRadDev = 0.0;
+    for (const auto& p : samples) {
+        maxRadDev = std::max(maxRadDev, std::abs(dist2(p, rotCenter) - rMean));
+    }
+    bool isCircularOuter = (rMean > 3.0 && maxRadDev <= std::max(0.8, 0.035 * rMean));
+
+    std::vector<const HoleFeature*> offCenterHoles;
+    for (const auto& h : board.holes) {
+        if (dist2(h.center2d, rotCenter) > std::max(1.5, 0.25 * h.radiusMm)) {
+            offCenterHoles.push_back(&h);
+        }
+    }
+
+    auto evalRotOrder = [&](int orderN, double& errOut) -> bool {
+        if (orderN < 2) return false;
+        double ang = (2.0 * kPi) / static_cast<double>(orderN);
+        double c = std::cos(ang), s = std::sin(ang);
+
+        double outerSum = 0.0;
+        for (const auto& p : samples) {
+            Vec2 rp = rotatePointAround(p, rotCenter, c, s);
+            outerSum += Mesh2D::distanceToPolygonBoundary(rp, outer);
+        }
+        double outerErr = outerSum / static_cast<double>(std::max<size_t>(1, samples.size()));
+
+        double holeErr = 0.0;
+        double holeMax = 0.0;
+        if (!offCenterHoles.empty()) {
+            for (const auto* h : offCenterHoles) {
+                Vec2 rh = rotatePointAround(h->center2d, rotCenter, c, s);
+                double bestD = 1e9;
+                for (const auto* h2 : offCenterHoles) {
+                    if (std::abs(h->radiusMm - h2->radiusMm) <= std::max(1.5, 0.25 * h->radiusMm)) {
+                        bestD = std::min(bestD, dist2(rh, h2->center2d));
+                    }
+                }
+                holeErr += bestD;
+                holeMax = std::max(holeMax, bestD);
+            }
+            holeErr /= static_cast<double>(offCenterHoles.size());
+        }
+
+        errOut = offCenterHoles.empty() ? outerErr : (0.65 * outerErr + 0.35 * holeErr);
+        return (outerErr <= acceptTol && holeMax <= acceptTol);
+    };
+
+    int detectedRot = 1;
+    double detectedRotErr = maxRadDev;
+    if (isCircularOuter && offCenterHoles.empty()) {
+        detectedRot = 0; // infinite symmetry lines (pure circle / concentric ring)
+        detectedRotErr = maxRadDev;
+    } else {
+        const int candidateOrders[] = {12, 8, 6, 5, 4, 3, 2};
+        for (int ord : candidateOrders) {
+            double err = 0.0;
+            if (evalRotOrder(ord, err)) {
+                detectedRot = ord;
+                detectedRotErr = err;
+                break;
+            }
+        }
+    }
+
+    best.isCircular = isCircularOuter;
+    best.detectedRotOrder = detectedRot;
+
+    if (bestScore <= acceptTol) {
+        best.valid = true;
+        best.origin = (isCircularOuter || detectedRot != 1) ? rotCenter : bestOrig;
+        if (detectedRot >= 2 && !offCenterHoles.empty()) {
+            const HoleFeature* firstH = offCenterHoles.front();
+            double aH = std::atan2(firstH->center2d.y - rotCenter.y, firstH->center2d.x - rotCenter.x);
+            best.dir = {std::cos(aH), std::sin(aH)};
+        } else {
+            best.dir = {std::cos(bestAng), std::sin(bestAng)};
+        }
+        best.errorMm = bestScore;
+    } else if (isCircularOuter || detectedRot != 1) {
+        best.valid = true;
+        best.origin = rotCenter;
+        if (!offCenterHoles.empty()) {
+            const HoleFeature* firstH = offCenterHoles.front();
+            double aH = std::atan2(firstH->center2d.y - rotCenter.y, firstH->center2d.x - rotCenter.x);
+            best.dir = {std::cos(aH), std::sin(aH)};
+        } else {
+            best.dir = {0.0, 1.0};
+        }
+        best.errorMm = detectedRotErr;
+    } else {
+        best.valid = false;
+        best.origin = bestOrig;
+        best.dir = {std::cos(bestAng), std::sin(bestAng)};
+        best.errorMm = bestScore;
+    }
     return best;
 }
 
@@ -998,6 +1156,8 @@ bool TrussOptimizer::optimizeBoard(const BoardGeometryInfo& board,
         sym = detectSymmetryAxis(board);
     }
     const bool useSym = (setup.config.enforceSymmetry && sym.valid);
+    const bool useRotSym = (useSym && setup.config.useRotationalSymmetry && setup.config.rotationalSymmetryLines >= 2);
+    const int rotN = useRotSym ? std::clamp(setup.config.rotationalSymmetryLines, 2, 12) : 1;
 
     const double rimKeep    = std::max(0.5, setup.config.edgeKeepInMm);
     const double holeMargin = std::max(0.5, setup.config.holeMarginMm);
@@ -1009,7 +1169,286 @@ bool TrussOptimizer::optimizeBoard(const BoardGeometryInfo& board,
     std::vector<std::vector<Vec2>> finalCutouts;
     std::vector<std::pair<Vec2, Vec2>> trussLines;
 
-    if (setup.config.method == OptMethod::Isogrid) {
+    if (useRotSym) {
+        // --- N-FOLD ROTATIONAL & DIHEDRAL SYMMETRY (Circular Disks, Hubs, Flanges, Wedges) ---
+        Vec2 rotCenter = sym.origin;
+        double theta0 = std::atan2(sym.dir.y, sym.dir.x) + setup.config.rotationalAngleDeg * (kPi / 180.0);
+        sym.dir = {std::cos(theta0), std::sin(theta0)};
+        sym.detectedRotOrder = rotN;
+
+        const double toolR = std::max(0.2, setup.config.cncToolRadiusMm);
+        const double minPocketArea = std::max(10.0, 1.15 * kPi * toolR * toolR);
+        const double dPhi = (2.0 * kPi) / static_cast<double>(rotN);
+
+        double maxR = 20.0;
+        for (const auto& p : board.outerContour2d) {
+            maxR = std::max(maxR, dist2(p, rotCenter));
+        }
+        double rOuterBound = maxR + 12.0;
+
+        // Build primary radial sector polygon [theta0, theta0 + dPhi] inset by 0.5*ribWidth on both spoke edges
+        std::vector<Vec2> sectorPoly;
+        {
+            int arcSegs = std::max(10, 48 / rotN);
+            sectorPoly.push_back(rotCenter);
+            for (int s = 0; s <= arcSegs; ++s) {
+                double a = theta0 + dPhi * (static_cast<double>(s) / static_cast<double>(arcSegs));
+                sectorPoly.push_back({rotCenter.x + rOuterBound * std::cos(a),
+                                      rotCenter.y + rOuterBound * std::sin(a)});
+            }
+            // Inset inward by 0.5*ribWidth along both spoke boundaries (works for all N >= 2!)
+            Vec2 n0{-std::sin(theta0), std::cos(theta0)};
+            Vec2 n1{ std::sin(theta0 + dPhi), -std::cos(theta0 + dPhi)};
+            sectorPoly = clipPolygonHalfPlane(sectorPoly,
+                                              {rotCenter.x + 0.5 * ribWidth * n0.x, rotCenter.y + 0.5 * ribWidth * n0.y},
+                                              n0);
+            sectorPoly = clipPolygonHalfPlane(sectorPoly,
+                                              {rotCenter.x + 0.5 * ribWidth * n1.x, rotCenter.y + 0.5 * ribWidth * n1.y},
+                                              n1);
+        }
+
+        // Helper: intersect sector face with board design domain + rotated keep-ins, and apply CNC R_min opening
+        auto buildAndReplicateSectorCell = [&](const std::vector<Vec2>& rawSectorCell, int groupId) {
+            if (rawSectorCell.size() < 3) return;
+            try {
+                TopoDS_Wire secW = makeOcctWire2D(rawSectorCell);
+                if (secW.IsNull()) return;
+                BRepBuilderAPI_MakeFace mfSec(secW, Standard_True);
+                if (!mfSec.IsDone()) return;
+                TopoDS_Shape curShape = mfSec.Face();
+
+                // Intersect with outer board contour inset by edgeKeepInMm
+                if (board.outerContour2d.size() >= 3) {
+                    TopoDS_Wire outerBoardW = makeOcctWire2D(cleanPolygon(board.outerContour2d, 0.15));
+                    if (!outerBoardW.IsNull()) {
+                        BRepBuilderAPI_MakeFace fullBoardFace(outerBoardW, Standard_True);
+                        TopoDS_Shape validRimShape;
+                        if (rimKeep > 0.25) {
+                            BRepOffsetAPI_MakeOffset rimOp(outerBoardW, GeomAbs_Arc);
+                            rimOp.Perform(-rimKeep);
+                            if (rimOp.IsDone() && !rimOp.Shape().IsNull()) {
+                                double bestA = 0.0;
+                                TopoDS_Wire bestW;
+                                for (TopExp_Explorer exp(rimOp.Shape(), TopAbs_WIRE); exp.More(); exp.Next()) {
+                                    TopoDS_Wire w = TopoDS::Wire(exp.Current());
+                                    BRepBuilderAPI_MakeFace mf(w, Standard_True);
+                                    if (!mf.IsDone()) continue;
+                                    GProp_GProps gp;
+                                    BRepGProp::SurfaceProperties(mf.Face(), gp);
+                                    if (std::abs(gp.Mass()) > bestA) { bestA = std::abs(gp.Mass()); bestW = w; }
+                                }
+                                if (!bestW.IsNull()) {
+                                    BRepBuilderAPI_MakeFace rimFace(bestW, Standard_True);
+                                    if (rimFace.IsDone()) validRimShape = rimFace.Face();
+                                }
+                            }
+                        } else if (fullBoardFace.IsDone()) {
+                            validRimShape = fullBoardFace.Face();
+                        }
+
+                        if (!validRimShape.IsNull()) {
+                            BRepAlgoAPI_Cut trimOuter(mfSec.Face(), validRimShape);
+                            trimOuter.Build();
+                            if (trimOuter.IsDone() && !trimOuter.Shape().IsNull()) {
+                                BRepAlgoAPI_Cut keepInside(curShape, trimOuter.Shape());
+                                keepInside.Build();
+                                if (keepInside.IsDone() && !keepInside.Shape().IsNull()) curShape = keepInside.Shape();
+                            }
+                        }
+                    }
+                }
+
+                // Subtract keep-in disks for ALL holes across all N rotational pre-images
+                // so every rotated pocket copy stays cleanly clear of every bolt/bearing hole!
+                for (const auto& h : board.holes) {
+                    double rKeep = effectiveHoleKeepInRadius(h, setup.config);
+                    for (int k = 0; k < rotN; ++k) {
+                        double ang = -static_cast<double>(k) * dPhi;
+                        Vec2 rotH = rotatePointAround(h.center2d, rotCenter, std::cos(ang), std::sin(ang));
+                        TopoDS_Face disk = makeOcctDisk2D(rotH, rKeep);
+                        BRepAlgoAPI_Cut cut(curShape, disk);
+                        cut.Build();
+                        if (cut.IsDone() && !cut.Shape().IsNull()) curShape = cut.Shape();
+                    }
+                }
+                for (const auto& reg : setup.customRegions) {
+                    if (reg.isVoid) continue;
+                    for (int k = 0; k < rotN; ++k) {
+                        double ang = -static_cast<double>(k) * dPhi;
+                        Vec2 rotReg = rotatePointAround(reg.center2d, rotCenter, std::cos(ang), std::sin(ang));
+                        TopoDS_Face disk = makeOcctDisk2D(rotReg, reg.radiusMm);
+                        BRepAlgoAPI_Cut cut(curShape, disk);
+                        cut.Build();
+                        if (cut.IsDone() && !cut.Shape().IsNull()) curShape = cut.Shape();
+                    }
+                }
+
+                // Extract each valid face inside this sector (e.g. if a ring or rib split it)
+                std::vector<std::vector<Vec2>> sectorCutLoops;
+                for (TopExp_Explorer fExp(curShape, TopAbs_FACE); fExp.More(); fExp.Next()) {
+                    TopoDS_Face f = TopoDS::Face(fExp.Current());
+                    GProp_GProps gp;
+                    BRepGProp::SurfaceProperties(f, gp);
+                    if (std::abs(gp.Mass()) < minPocketArea) continue;
+
+                    TopoDS_Wire outerW = BRepTools::OuterWire(f);
+                    BRepOffsetAPI_MakeOffset erodeOp(outerW, GeomAbs_Arc);
+                    erodeOp.Perform(-toolR);
+                    if (!erodeOp.IsDone() || erodeOp.Shape().IsNull()) continue;
+
+                    for (TopExp_Explorer wExp(erodeOp.Shape(), TopAbs_WIRE); wExp.More(); wExp.Next()) {
+                        TopoDS_Wire coreW = TopoDS::Wire(wExp.Current());
+                        BRepBuilderAPI_MakeFace mfCore(coreW, Standard_True);
+                        if (!mfCore.IsDone()) continue;
+                        GProp_GProps gpCore;
+                        BRepGProp::SurfaceProperties(mfCore.Face(), gpCore);
+                        if (std::abs(gpCore.Mass()) < 0.35) continue;
+
+                        BRepOffsetAPI_MakeOffset dilateOp(coreW, GeomAbs_Arc);
+                        dilateOp.Perform(+toolR);
+                        if (!dilateOp.IsDone() || dilateOp.Shape().IsNull()) continue;
+
+                        for (TopExp_Explorer w2Exp(dilateOp.Shape(), TopAbs_WIRE); w2Exp.More(); w2Exp.Next()) {
+                            TopoDS_Wire finW = TopoDS::Wire(w2Exp.Current());
+                            BRepBuilderAPI_MakeFace mfFin(finW, Standard_True);
+                            if (!mfFin.IsDone()) continue;
+                            GProp_GProps gpFin;
+                            BRepGProp::SurfaceProperties(mfFin.Face(), gpFin);
+                            if (std::abs(gpFin.Mass()) < minPocketArea) continue;
+
+                            auto loop = sampleOcctWire2D(finW);
+                            if (loop.size() >= 3) {
+                                sectorCutLoops.push_back(std::move(loop));
+                            }
+                        }
+                    }
+                }
+
+                // Replicate each extracted CNC pocket across all N rotational sectors
+                for (size_t sIdx = 0; sIdx < sectorCutLoops.size(); ++sIdx) {
+                    const auto& baseLoop = sectorCutLoops[sIdx];
+                    int curSymGroup = groupId * 100 + static_cast<int>(sIdx);
+                    for (int k = 0; k < rotN; ++k) {
+                        double rotAng = static_cast<double>(k) * dPhi;
+                        auto rotCut = (k == 0) ? baseLoop : rotatePolygonAround(baseLoop, rotCenter, rotAng);
+                        if (polygonSignedArea(rotCut) < 0.0) std::reverse(rotCut.begin(), rotCut.end());
+                        Vec2 cen = polygonCentroid(rotCut);
+                        if (!Mesh2D::pointInPolygon(cen, board.outerContour2d)) continue;
+
+                        TrussPocketCell tc;
+                        tc.rawPoly = (k == 0) ? rawSectorCell : rotatePolygonAround(rawSectorCell, rotCenter, rotAng);
+                        if (polygonSignedArea(tc.rawPoly) < 0.0) std::reverse(tc.rawPoly.begin(), tc.rawPoly.end());
+                        tc.mirrorTwinIdx = -1;
+                        tc.symGroupId = curSymGroup;
+                        tc.enabled = true;
+                        finalCells.push_back(std::move(tc));
+                        finalCutouts.push_back(std::move(rotCut));
+                    }
+                }
+            } catch (...) {
+            }
+        };
+
+        if (setup.config.method == OptMethod::Isogrid) {
+            const double pitch = std::clamp(setup.config.isogridPitchMm, 10.0, 120.0);
+            Vec2 e1{pitch * std::cos(theta0), pitch * std::sin(theta0)};
+            Vec2 e2{pitch * std::cos(theta0 + kPi / 3.0), pitch * std::sin(theta0 + kPi / 3.0)};
+            int nGrid = std::clamp(static_cast<int>(std::ceil(2.2 * rOuterBound / (pitch * 0.866))) + 2, 4, 42);
+
+            auto gridPt = [&](int i, int j) -> Vec2 {
+                return {rotCenter.x + i * e1.x + j * e2.x,
+                        rotCenter.y + i * e1.y + j * e2.y};
+            };
+            int grpId = 1;
+            auto tryIsoInSector = [&](const Vec2& A, const Vec2& B, const Vec2& C) {
+                std::vector<Vec2> tri = {A, B, C};
+                if (polygonSignedArea(tri) < 0.0) std::reverse(tri.begin(), tri.end());
+                Vec2 n0{-std::sin(theta0), std::cos(theta0)};
+                Vec2 n1{ std::sin(theta0 + dPhi), -std::cos(theta0 + dPhi)};
+                auto clipped = clipPolygonHalfPlane(tri, rotCenter, n0);
+                clipped = clipPolygonHalfPlane(clipped, rotCenter, n1);
+                if (clipped.size() < 3 || std::abs(polygonSignedArea(clipped)) < minPocketArea) return;
+                clipped = clipPolygonHalfPlane(clipped, {rotCenter.x + 0.5 * ribWidth * n0.x, rotCenter.y + 0.5 * ribWidth * n0.y}, n0);
+                clipped = clipPolygonHalfPlane(clipped, {rotCenter.x + 0.5 * ribWidth * n1.x, rotCenter.y + 0.5 * ribWidth * n1.y}, n1);
+                if (clipped.size() < 3 || std::abs(polygonSignedArea(clipped)) < minPocketArea) return;
+
+                buildAndReplicateSectorCell(clipped, grpId++);
+                for (int k = 0; k < rotN; ++k) {
+                    double rotAng = static_cast<double>(k) * dPhi;
+                    double c = std::cos(rotAng), s = std::sin(rotAng);
+                    trussLines.emplace_back(rotatePointAround(A, rotCenter, c, s), rotatePointAround(B, rotCenter, c, s));
+                    trussLines.emplace_back(rotatePointAround(B, rotCenter, c, s), rotatePointAround(C, rotCenter, c, s));
+                    trussLines.emplace_back(rotatePointAround(C, rotCenter, c, s), rotatePointAround(A, rotCenter, c, s));
+                }
+            };
+            for (int i = -nGrid; i < nGrid; ++i) {
+                for (int j = -nGrid; j < nGrid; ++j) {
+                    Vec2 p00 = gridPt(i, j);
+                    Vec2 p10 = gridPt(i + 1, j);
+                    Vec2 p01 = gridPt(i, j + 1);
+                    Vec2 p11 = gridPt(i + 1, j + 1);
+                    tryIsoInSector(p00, p10, p01);
+                    tryIsoInSector(p10, p11, p01);
+                }
+            }
+        } else {
+            // Spoked wheel / sector cutout layout in HoleTruss rotational mode
+            double innerHoleR = 0.0;
+            for (const auto& h : board.holes) {
+                if (dist2(h.center2d, rotCenter) < 0.2 * std::max(board.widthMm, board.heightMm)) {
+                    innerHoleR = std::max(innerHoleR, effectiveHoleKeepInRadius(h, setup.config));
+                }
+            }
+            double outerMinR = maxR;
+            for (const auto& p : board.outerContour2d) {
+                outerMinR = std::min(outerMinR, dist2(p, rotCenter));
+            }
+            double radialSpan = (outerMinR - rimKeep) - innerHoleR;
+            double bStep = std::max(20.0, setup.config.trussBoundaryStepMm);
+
+            if (radialSpan > 1.45 * bStep && radialSpan > 2.5 * (ribWidth + 2.0 * toolR)) {
+                double rSplit = innerHoleR + 0.5 * radialSpan;
+                double rInLim = rSplit - 0.5 * ribWidth;
+                double rOutLim = rSplit + 0.5 * ribWidth;
+
+                // Inner ring sector & outer ring sector
+                int arcSegs = std::max(10, 48 / rotN);
+                Vec2 n0{-std::sin(theta0), std::cos(theta0)};
+                Vec2 n1{ std::sin(theta0 + dPhi), -std::cos(theta0 + dPhi)};
+
+                std::vector<Vec2> innerSec;
+                innerSec.push_back(rotCenter);
+                for (int s = 0; s <= arcSegs; ++s) {
+                    double a = theta0 + dPhi * (static_cast<double>(s) / static_cast<double>(arcSegs));
+                    innerSec.push_back({rotCenter.x + rInLim * std::cos(a), rotCenter.y + rInLim * std::sin(a)});
+                }
+                innerSec = clipPolygonHalfPlane(innerSec, {rotCenter.x + 0.5 * ribWidth * n0.x, rotCenter.y + 0.5 * ribWidth * n0.y}, n0);
+                innerSec = clipPolygonHalfPlane(innerSec, {rotCenter.x + 0.5 * ribWidth * n1.x, rotCenter.y + 0.5 * ribWidth * n1.y}, n1);
+                buildAndReplicateSectorCell(innerSec, 1);
+
+                std::vector<Vec2> outerSec;
+                for (int s = 0; s <= arcSegs; ++s) {
+                    double a = theta0 + dPhi * (static_cast<double>(s) / static_cast<double>(arcSegs));
+                    outerSec.push_back({rotCenter.x + rOuterBound * std::cos(a), rotCenter.y + rOuterBound * std::sin(a)});
+                }
+                for (int s = arcSegs; s >= 0; --s) {
+                    double a = theta0 + dPhi * (static_cast<double>(s) / static_cast<double>(arcSegs));
+                    outerSec.push_back({rotCenter.x + rOutLim * std::cos(a), rotCenter.y + rOutLim * std::sin(a)});
+                }
+                outerSec = clipPolygonHalfPlane(outerSec, {rotCenter.x + 0.5 * ribWidth * n0.x, rotCenter.y + 0.5 * ribWidth * n0.y}, n0);
+                outerSec = clipPolygonHalfPlane(outerSec, {rotCenter.x + 0.5 * ribWidth * n1.x, rotCenter.y + 0.5 * ribWidth * n1.y}, n1);
+                buildAndReplicateSectorCell(outerSec, 2);
+            } else {
+                buildAndReplicateSectorCell(sectorPoly, 1);
+            }
+
+            // Record the N radial spoke lines for canvas visualization
+            for (int k = 0; k < rotN; ++k) {
+                double a = theta0 + static_cast<double>(k) * dPhi;
+                trussLines.emplace_back(rotCenter, Vec2{rotCenter.x + maxR * std::cos(a), rotCenter.y + maxR * std::sin(a)});
+            }
+        }
+    } else if (setup.config.method == OptMethod::Isogrid) {
         // --- UNIFORM 60-DEGREE ISOGRID LATTICE ---
         const double pitch = std::clamp(setup.config.isogridPitchMm, 10.0, 120.0);
         const double angRad = useSym

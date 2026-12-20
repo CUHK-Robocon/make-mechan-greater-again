@@ -1,6 +1,6 @@
-# Tunpo
+# MechKit — CAD Automation & Fabrication Suite
 
-**Tunpo** (`make-mechan-greater-again`) is a native **C++20** desktop engineering workbench for multi-body **Board Parts Topology Optimization**, featuring direct SolidWorks COM integration (`2018-2027`), an OpenCASCADE B-Rep kernel, hardware-accelerated Dear ImGui + OpenGL rendering, and CNC-ready output generation.
+**MechKit** (formerly *Tunpo*) is a native **C++20** desktop **CAD Automation & Fabrication Suite**, featuring direct SolidWorks COM integration (`2018-2027`), an OpenCASCADE B-Rep kernel, hardware-accelerated Dear ImGui + OpenGL rendering, multi-language UI (`English`, `简体中文`, `繁體中文`, `日本語`), and manufacturing-ready output generation.
 
 > Current Release: **v0.0.3** (driven from [`VERSION`](VERSION))
 
@@ -32,7 +32,7 @@
 
 ## Quick Install (Windows x64)
 
-Download `Tunpo-<version>-win64-setup.exe` (or `Tunpo-<version>-win64-portable.zip`) from **[Releases](https://github.com/CUHK-Robocon/make-mechan-greater-again/releases)** and run the installer.  
+Download `MechKit-<version>-win64-setup.exe` (or `MechKit-<version>-win64-portable.zip`) from **[Releases](https://github.com/CUHK-Robocon/make-mechan-greater-again/releases)** and run the installer.  
 SolidWorks is optional: STEP import, 2D/2.5D optimization, `.DXF`, `.STEP`, `.x_t`, and HTML reports work standalone; SolidWorks COM enables direct `.SLDPRT` opening and native cut-feature writeback.
 
 ---
@@ -52,7 +52,7 @@ Install [MSYS2](https://www.msys2.org/) with UCRT64 packages:
 
 ### Build & Package
 Run either script from the project root:
-- **`build_installer.bat`** — compiles Release targets (`Tunpo.exe` + `bto_cli.exe`), runs standalone self-tests, and builds `dist\Tunpo-<version>-win64-setup.exe`, portable ZIP, and `dist\latest.json`.
+- **`build_installer.bat`** — compiles Release targets (`MechKit.exe` + `mechkit_cli.exe`), runs standalone self-tests, and builds `dist\MechKit-<version>-win64-setup.exe`, portable ZIP, and `dist\latest.json`.
 - **`update_version.bat`** — bumps semantic version (patch/minor/major or explicit) in `VERSION`, rebuilds, tests, and packages an upgrade-ready installer.
 
 ---

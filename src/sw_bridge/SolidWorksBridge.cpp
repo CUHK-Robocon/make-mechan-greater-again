@@ -2,17 +2,21 @@
 
 #ifdef _WIN32
 #include "sw_bridge/ComDispatch.hpp"
+#include "core/Utf8.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <sstream>
+#include <unordered_map>
 
 namespace bto {
 
 namespace {
 
 constexpr long kSwDocPART = 1;
+constexpr long kSwDocASSEMBLY = 2;
 constexpr long kSwSolidBody = 0;
 constexpr long kSwOpenDocOptions_Silent = 1;
 constexpr long kSwOpenDocOptions_ReadOnly = 2;
@@ -20,7 +24,26 @@ constexpr long kSwSaveAsCurrentVersion = 0;
 constexpr long kSwSaveAsOptions_Silent = 1;
 constexpr long kSwSaveAsOptions_Copy = 2;
 constexpr long kSwStepAP = 354; // swUserPreferenceIntegerValue_e.swStepAP
+constexpr long kSwSaveAssemblyAsPartOptions = 201; // swUserPreferenceIntegerValue_e.swSaveAssemblyAsPartOptions
+constexpr long kSwSaveAsmAsPart_AllComponents = 1; // swSaveAsmAsPartOptions_e.swSaveAsmAsPart_AllComponents
+constexpr long kSwComponentSuppressed = 0; // swComponentSuppressionState_e.swComponentSuppressed
+constexpr long kSwComponentVisible = 1;    // swComponentVisibilityState_e.swComponentVisible
 constexpr long kSwFileLoadError_FutureVersion = 8192;
+
+std::string toLowerExt(const std::filesystem::path& p) {
+    std::string ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ext;
+}
+
+std::string extractLeafCompName(const std::string& name2) {
+    auto pos = name2.find_last_of('/');
+    if (pos != std::string::npos && pos + 1 < name2.size()) {
+        return name2.substr(pos + 1);
+    }
+    return name2;
+}
 
 std::atomic<bool> s_weLaunchedSw{false};
 
@@ -110,14 +133,14 @@ bool connectSolidWorks(ComObject& appOut, std::string& err) {
         return true;
     }
 
-    // Launch a persistent background SolidWorks COM instance (kept alive until Tunpo closes)
+    // Launch a persistent background SolidWorks COM instance (kept alive until MechKit closes)
     IDispatch* disp = nullptr;
     HRESULT hr = CoCreateInstance(clsid, nullptr, CLSCTX_LOCAL_SERVER, IID_IDispatch, reinterpret_cast<void**>(&disp));
     if (FAILED(hr) || !disp) {
         std::ostringstream oss;
         oss << "Failed to launch SolidWorks via COM (HRESULT=0x"
             << std::hex << static_cast<unsigned long>(hr)
-            << "). If SolidWorks is running as Administrator, launch Tunpo normally or close elevated SW.";
+            << "). If SolidWorks is running as Administrator, launch MechKit normally or close elevated SW.";
         err = oss.str();
         return false;
     }
@@ -269,7 +292,8 @@ bool SolidWorksBridge::exportPartToStep(const std::filesystem::path& sldprtPath,
     }
 
     std::filesystem::path absPath = fs::absolute(sldprtPath);
-    std::string absPathUtf8 = absPath.string();
+    std::string absPathUtf8 = pathToUtf8(absPath);
+    const bool isAsm = (toLowerExt(absPath) == ".sldasm");
 
     // Check if document is already open in SolidWorks so we don't close the user's tab
     bool alreadyOpen = false;
@@ -289,7 +313,7 @@ bool SolidWorksBridge::exportPartToStep(const std::filesystem::path& sldprtPath,
         long openErrors = 0;
         long openWarnings = 0;
         ComVariant vPath = ComVariant::fromUtf8(absPathUtf8);
-        ComVariant vType = ComVariant::fromInt(kSwDocPART);
+        ComVariant vType = ComVariant::fromInt(isAsm ? kSwDocASSEMBLY : kSwDocPART);
         ComVariant vOpts = ComVariant::fromInt(kSwOpenDocOptions_Silent | kSwOpenDocOptions_ReadOnly);
         ComVariant vCfg  = ComVariant::fromUtf8("");
         ComVariant vErr  = ComVariant::fromByRefLong(&openErrors);
@@ -302,7 +326,7 @@ bool SolidWorksBridge::exportPartToStep(const std::filesystem::path& sldprtPath,
             !docRes.isDispatch()) {
             std::ostringstream oss;
             if ((openErrors & kSwFileLoadError_FutureVersion) != 0) {
-                oss << "This .SLDPRT was saved in a newer SolidWorks version than installed on this PC "
+                oss << "This .SLDPRT / .SLDASM was saved in a newer SolidWorks version than installed on this PC "
                     << "(Future Version error). Export it as .STEP or Parasolid .x_t first.";
             } else {
                 oss << "SolidWorks OpenDoc6 failed for '" << absPathUtf8
@@ -315,7 +339,7 @@ bool SolidWorksBridge::exportPartToStep(const std::filesystem::path& sldprtPath,
         modelDoc = ComObject(docRes.asDispatchAddRef(), false);
     }
 
-    // Grab part title for closing later if we opened it
+    // Grab part/assembly title for closing later if we opened it
     std::string docTitle;
     {
         ComVariant titleRes;
@@ -325,74 +349,212 @@ bool SolidWorksBridge::exportPartToStep(const std::filesystem::path& sldprtPath,
         }
     }
 
-    // Read part-level default material
     resultOut = SwExportResult{};
     resultOut.exportedStepPath = fs::absolute(outputStepPath);
-    {
-        BSTR dbBstr = nullptr;
-        ComVariant vCfg = ComVariant::fromUtf8("");
-        ComVariant vDb = ComVariant::fromByRefBstr(&dbBstr);
-        ComVariant matRes;
-        std::string ign;
-        if (modelDoc.invoke(L"GetMaterialPropertyName2", {vCfg.raw(), vDb.raw()}, matRes, ign)) {
-            resultOut.partDefaultMaterial = cleanMaterialName(matRes.asUtf8());
+
+    if (!isAsm) {
+        // Read part-level default material
+        {
+            BSTR dbBstr = nullptr;
+            ComVariant vCfg = ComVariant::fromUtf8("");
+            ComVariant vDb = ComVariant::fromByRefBstr(&dbBstr);
+            ComVariant matRes;
+            std::string ign;
+            if (modelDoc.invoke(L"GetMaterialPropertyName2", {vCfg.raw(), vDb.raw()}, matRes, ign)) {
+                resultOut.partDefaultMaterial = cleanMaterialName(matRes.asUtf8());
+            }
+            if (dbBstr) SysFreeString(dbBstr);
         }
-        if (dbBstr) SysFreeString(dbBstr);
-    }
 
-    // Enumerate solid bodies via PartDoc::GetBodies2(swSolidBody, True)
-    {
-        ComVariant vBodyType = ComVariant::fromInt(kSwSolidBody);
-        ComVariant vVisOnly  = ComVariant::fromBool(true);
-        ComVariant bodiesRes;
+        // Enumerate solid bodies via PartDoc::GetBodies2(swSolidBody, True)
+        {
+            ComVariant vBodyType = ComVariant::fromInt(kSwSolidBody);
+            ComVariant vVisOnly  = ComVariant::fromBool(true);
+            ComVariant bodiesRes;
+            std::string ign;
+            if (modelDoc.invoke(L"GetBodies2", {vBodyType.raw(), vVisOnly.raw()}, bodiesRes, ign)) {
+                auto dispList = bodiesRes.asDispatchArrayAddRef();
+                for (IDispatch* rawBody : dispList) {
+                    ComObject bodyObj(rawBody, false);
+                    SwBodyMeta meta;
+
+                    ComVariant nameRes;
+                    if (bodyObj.getProperty(L"Name", nameRes, ign)) {
+                        meta.name = nameRes.asUtf8();
+                    }
+
+                    ComVariant vCfg = ComVariant::fromUtf8("");
+                    ComVariant matRes;
+                    if (bodyObj.invoke(L"GetMaterialIdName2", {vCfg.raw()}, matRes, ign)) {
+                        meta.material = cleanMaterialName(matRes.asUtf8());
+                    }
+                    if (meta.material.empty()) {
+                        meta.material = resultOut.partDefaultMaterial;
+                    }
+
+                    // GetBodyBox returns 6 doubles in meters: [xmin, ymin, zmin, xmax, ymax, zmax]
+                    ComVariant boxRes;
+                    if (bodyObj.invoke(L"GetBodyBox", {}, boxRes, ign)) {
+                        auto arr = boxRes.asDoubleArray();
+                        if (arr.size() >= 6) {
+                            meta.bboxMinMm = {arr[0] * 1000.0, arr[1] * 1000.0, arr[2] * 1000.0};
+                            meta.bboxMaxMm = {arr[3] * 1000.0, arr[4] * 1000.0, arr[5] * 1000.0};
+                            meta.centroidMm = {
+                                0.5 * (meta.bboxMinMm.x + meta.bboxMaxMm.x),
+                                0.5 * (meta.bboxMinMm.y + meta.bboxMaxMm.y),
+                                0.5 * (meta.bboxMinMm.z + meta.bboxMaxMm.z)
+                            };
+                        }
+                    }
+
+                    resultOut.bodies.push_back(std::move(meta));
+                }
+            }
+        }
+    } else {
+        // Assembly metadata extraction via AssemblyDoc::GetComponents(False)
+        // Cache material lookup per unique component file path to avoid redundant cross-process COM calls.
+        std::unordered_map<std::string, std::string> compMatCache;
+        ComVariant vTopOnly = ComVariant::fromBool(false);
+        ComVariant compsRes;
         std::string ign;
-        if (modelDoc.invoke(L"GetBodies2", {vBodyType.raw(), vVisOnly.raw()}, bodiesRes, ign)) {
-            auto dispList = bodiesRes.asDispatchArrayAddRef();
-            for (IDispatch* rawBody : dispList) {
-                ComObject bodyObj(rawBody, false);
-                SwBodyMeta meta;
+        if (modelDoc.invoke(L"GetComponents", {vTopOnly.raw()}, compsRes, ign)) {
+            auto compList = compsRes.asDispatchArrayAddRef();
+            for (IDispatch* rawComp : compList) {
+                ComObject compObj(rawComp, false);
 
+                ComVariant supRes;
+                if (compObj.invoke(L"GetSuppression2", {}, supRes, ign) &&
+                    supRes.asLong(kSwComponentSuppressed + 1) == kSwComponentSuppressed) {
+                    continue;
+                }
+                ComVariant visRes;
+                if (compObj.getProperty(L"Visible", visRes, ign) &&
+                    visRes.asLong(kSwComponentVisible) == 0) {
+                    continue;
+                }
+
+                std::string leafName;
                 ComVariant nameRes;
-                if (bodyObj.getProperty(L"Name", nameRes, ign)) {
-                    meta.name = nameRes.asUtf8();
+                if (compObj.getProperty(L"Name2", nameRes, ign)) {
+                    leafName = extractLeafCompName(nameRes.asUtf8());
                 }
 
-                ComVariant vCfg = ComVariant::fromUtf8("");
-                ComVariant matRes;
-                if (bodyObj.invoke(L"GetMaterialIdName2", {vCfg.raw()}, matRes, ign)) {
-                    meta.material = cleanMaterialName(matRes.asUtf8());
-                }
-                if (meta.material.empty()) {
-                    meta.material = resultOut.partDefaultMaterial;
+                std::string compPathKey;
+                ComVariant pathRes;
+                if (compObj.invoke(L"GetPathName", {}, pathRes, ign)) {
+                    compPathKey = pathRes.asUtf8();
+                    std::transform(compPathKey.begin(), compPathKey.end(), compPathKey.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                 }
 
-                // GetBodyBox returns 6 doubles in meters: [xmin, ymin, zmin, xmax, ymax, zmax]
-                ComVariant boxRes;
-                if (bodyObj.invoke(L"GetBodyBox", {}, boxRes, ign)) {
-                    auto arr = boxRes.asDoubleArray();
-                    if (arr.size() >= 6) {
-                        meta.bboxMinMm = {arr[0] * 1000.0, arr[1] * 1000.0, arr[2] * 1000.0};
-                        meta.bboxMaxMm = {arr[3] * 1000.0, arr[4] * 1000.0, arr[5] * 1000.0};
-                        meta.centroidMm = {
-                            0.5 * (meta.bboxMinMm.x + meta.bboxMaxMm.x),
-                            0.5 * (meta.bboxMinMm.y + meta.bboxMaxMm.y),
-                            0.5 * (meta.bboxMinMm.z + meta.bboxMaxMm.z)
+                std::string compMat;
+                auto matIt = compPathKey.empty() ? compMatCache.end() : compMatCache.find(compPathKey);
+                if (matIt != compMatCache.end()) {
+                    compMat = matIt->second;
+                } else {
+                    ComVariant compDocRes;
+                    if (compObj.invoke(L"GetModelDoc2", {}, compDocRes, ign) && compDocRes.isDispatch()) {
+                        ComObject compDoc(compDocRes.asDispatchAddRef(), false);
+                        BSTR dbBstr = nullptr;
+                        ComVariant vCfg = ComVariant::fromUtf8("");
+                        ComVariant vDb = ComVariant::fromByRefBstr(&dbBstr);
+                        ComVariant matRes;
+                        if (compDoc.invoke(L"GetMaterialPropertyName2", {vCfg.raw(), vDb.raw()}, matRes, ign)) {
+                            compMat = cleanMaterialName(matRes.asUtf8());
+                        }
+                        if (dbBstr) SysFreeString(dbBstr);
+                    }
+                    if (!compPathKey.empty()) {
+                        compMatCache.emplace(compPathKey, compMat);
+                    }
+                }
+
+                // Read component-to-assembly transform if available (MathTransform::ArrayData)
+                std::vector<double> xfData;
+                ComVariant xfRes;
+                if (compObj.invoke(L"GetTransform2", {}, xfRes, ign) && xfRes.isDispatch()) {
+                    ComObject xfObj(xfRes.asDispatchAddRef(), false);
+                    ComVariant arrRes;
+                    if (xfObj.getProperty(L"ArrayData", arrRes, ign)) {
+                        xfData = arrRes.asDoubleArray();
+                    }
+                }
+
+                bool emittedPerBody = false;
+                ComVariant vBT = ComVariant::fromInt(kSwSolidBody);
+                ComVariant bodiesRes;
+                if (xfData.size() >= 12 &&
+                    compObj.invoke(L"GetBodies2", {vBT.raw()}, bodiesRes, ign)) {
+                    auto bList = bodiesRes.asDispatchArrayAddRef();
+                    if (bList.size() > 1) {
+                        double sc = (xfData.size() > 12 && xfData[12] > 1e-9) ? xfData[12] : 1.0;
+                        auto xformPtMm = [&](double x, double y, double z) -> Vec3 {
+                            double rx = (xfData[0] * x + xfData[3] * y + xfData[6] * z) * sc + xfData[9];
+                            double ry = (xfData[1] * x + xfData[4] * y + xfData[7] * z) * sc + xfData[10];
+                            double rz = (xfData[2] * x + xfData[5] * y + xfData[8] * z) * sc + xfData[11];
+                            return {rx * 1000.0, ry * 1000.0, rz * 1000.0};
                         };
+
+                        for (IDispatch* rawB : bList) {
+                            ComObject bObj(rawB, false);
+                            SwBodyMeta meta;
+                            std::string bName;
+                            ComVariant bnRes;
+                            if (bObj.getProperty(L"Name", bnRes, ign)) bName = bnRes.asUtf8();
+                            meta.name = leafName.empty() ? bName
+                                                         : (bName.empty() ? leafName : (leafName + "_" + bName));
+                            meta.material = compMat;
+                            ComVariant boxRes;
+                            if (bObj.invoke(L"GetBodyBox", {}, boxRes, ign)) {
+                                auto arr = boxRes.asDoubleArray();
+                                if (arr.size() >= 6) {
+                                    Vec3 mn{1e18, 1e18, 1e18}, mx{-1e18, -1e18, -1e18};
+                                    for (int ix = 0; ix < 2; ++ix) {
+                                        for (int iy = 0; iy < 2; ++iy) {
+                                            for (int iz = 0; iz < 2; ++iz) {
+                                                Vec3 p = xformPtMm(ix ? arr[3] : arr[0],
+                                                                   iy ? arr[4] : arr[1],
+                                                                   iz ? arr[5] : arr[2]);
+                                                mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mn.z = std::min(mn.z, p.z);
+                                                mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); mx.z = std::max(mx.z, p.z);
+                                            }
+                                        }
+                                    }
+                                    meta.bboxMinMm = mn;
+                                    meta.bboxMaxMm = mx;
+                                    meta.centroidMm = {0.5 * (mn.x + mx.x), 0.5 * (mn.y + mx.y), 0.5 * (mn.z + mx.z)};
+                                }
+                            }
+                            resultOut.bodies.push_back(std::move(meta));
+                        }
+                        emittedPerBody = true;
+                    } else {
+                        for (IDispatch* rawB : bList) rawB->Release();
                     }
                 }
 
-                // GetMassProperties(density=1.0) returns [cx, cy, cz, volume_m3, area_m2]
-                ComVariant vDens = ComVariant::fromDouble(1.0);
-                ComVariant massRes;
-                if (bodyObj.invoke(L"GetMassProperties", {vDens.raw()}, massRes, ign)) {
-                    auto arr = massRes.asDoubleArray();
-                    if (arr.size() >= 4) {
-                        meta.centroidMm = {arr[0] * 1000.0, arr[1] * 1000.0, arr[2] * 1000.0};
-                        meta.volumeMm3 = arr[3] * 1e9;
+                if (!emittedPerBody) {
+                    ComVariant vIncAssy = ComVariant::fromBool(false);
+                    ComVariant vIncRef  = ComVariant::fromBool(false);
+                    ComVariant boxRes;
+                    if (compObj.invoke(L"GetBox", {vIncAssy.raw(), vIncRef.raw()}, boxRes, ign)) {
+                        auto arr = boxRes.asDoubleArray();
+                        if (arr.size() >= 6) {
+                            SwBodyMeta meta;
+                            meta.name = leafName;
+                            meta.material = compMat;
+                            meta.bboxMinMm = {arr[0] * 1000.0, arr[1] * 1000.0, arr[2] * 1000.0};
+                            meta.bboxMaxMm = {arr[3] * 1000.0, arr[4] * 1000.0, arr[5] * 1000.0};
+                            meta.centroidMm = {
+                                0.5 * (meta.bboxMinMm.x + meta.bboxMaxMm.x),
+                                0.5 * (meta.bboxMinMm.y + meta.bboxMaxMm.y),
+                                0.5 * (meta.bboxMinMm.z + meta.bboxMaxMm.z)
+                            };
+                            resultOut.bodies.push_back(std::move(meta));
+                        }
                     }
                 }
-
-                resultOut.bodies.push_back(std::move(meta));
             }
         }
     }
@@ -442,7 +604,7 @@ bool SolidWorksBridge::exportOptimizedSldprt(const std::filesystem::path& origin
     if (outParasolidPath) outParasolidPath->clear();
     namespace fs = std::filesystem;
     if (!fs::exists(originalSldprtPath)) {
-        errorOut = "Original .SLDPRT not found: " + originalSldprtPath.string();
+        errorOut = "Original .SLDPRT / .SLDASM not found: " + originalSldprtPath.string();
         return false;
     }
     if (boardCuts.empty()) {
@@ -450,17 +612,7 @@ bool SolidWorksBridge::exportOptimizedSldprt(const std::filesystem::path& origin
         return false;
     }
 
-    // Never overwrite the original file: copy to output subfolder first
-    try {
-        fs::create_directories(outputSldprtPath.parent_path());
-        fs::copy_file(originalSldprtPath, outputSldprtPath, fs::copy_options::overwrite_existing);
-        // Clear read-only attribute if present on the copied file
-        fs::permissions(outputSldprtPath, fs::perms::owner_write, fs::perm_options::add);
-    } catch (const std::exception& e) {
-        errorOut = std::string("Failed copying .SLDPRT to output folder: ") + e.what();
-        return false;
-    }
-
+    const bool isAsm = (toLowerExt(originalSldprtPath) == ".sldasm");
     ComScope com;
     if (!com.ok()) {
         errorOut = "Failed to initialize Windows COM.";
@@ -472,6 +624,102 @@ bool SolidWorksBridge::exportOptimizedSldprt(const std::filesystem::path& origin
         return false;
     }
     const int swYear = queryRunningSolidWorksYear(swApp);
+
+    // Never overwrite the original file: copy .SLDPRT or convert .SLDASM -> multi-body .SLDPRT first
+    try {
+        fs::create_directories(outputSldprtPath.parent_path());
+        if (isAsm) {
+            std::error_code ec;
+            if (fs::exists(outputSldprtPath, ec)) {
+                fs::remove(outputSldprtPath, ec);
+            }
+        } else {
+            fs::copy_file(originalSldprtPath, outputSldprtPath, fs::copy_options::overwrite_existing);
+            // Clear read-only attribute if present on the copied file
+            fs::permissions(outputSldprtPath, fs::perms::owner_write, fs::perm_options::add);
+        }
+    } catch (const std::exception& e) {
+        errorOut = std::string("Failed preparing output .SLDPRT: ") + e.what();
+        return false;
+    }
+
+    if (isAsm) {
+        std::string absAsm = pathToUtf8(fs::absolute(originalSldprtPath));
+        std::string absOutPart = pathToUtf8(fs::absolute(outputSldprtPath));
+        bool asmAlreadyOpen = false;
+        ComObject asmDoc;
+        std::string ignAsm;
+        {
+            ComVariant vAsmPath = ComVariant::fromUtf8(absAsm);
+            ComVariant existingRes;
+            if (swApp.invoke(L"GetOpenDocumentByName", {vAsmPath.raw()}, existingRes, ignAsm) &&
+                existingRes.isDispatch()) {
+                asmDoc = ComObject(existingRes.asDispatchAddRef(), false);
+                asmAlreadyOpen = true;
+            }
+        }
+        if (!asmDoc.valid()) {
+            long openErr = 0, openWarn = 0;
+            ComVariant vPath = ComVariant::fromUtf8(absAsm);
+            ComVariant vType = ComVariant::fromInt(kSwDocASSEMBLY);
+            ComVariant vOpts = ComVariant::fromInt(kSwOpenDocOptions_Silent | kSwOpenDocOptions_ReadOnly);
+            ComVariant vCfg  = ComVariant::fromUtf8("");
+            ComVariant vErr  = ComVariant::fromByRefLong(&openErr);
+            ComVariant vWarn = ComVariant::fromByRefLong(&openWarn);
+            ComVariant docRes;
+            if (!swApp.invoke(L"OpenDoc6",
+                              {vPath.raw(), vType.raw(), vOpts.raw(), vCfg.raw(), vErr.raw(), vWarn.raw()},
+                              docRes, errorOut) || !docRes.isDispatch()) {
+                if ((openErr & kSwFileLoadError_FutureVersion) != 0) {
+                    errorOut = "Source .SLDASM is a Future Version for this SolidWorks install.";
+                } else {
+                    errorOut = "SolidWorks failed to open source .SLDASM: " + errorOut;
+                }
+                return false;
+            }
+            asmDoc = ComObject(docRes.asDispatchAddRef(), false);
+        }
+
+        std::string asmTitle;
+        {
+            ComVariant tRes;
+            if (asmDoc.invoke(L"GetTitle", {}, tRes, ignAsm)) asmTitle = tRes.asUtf8();
+        }
+
+        // Save assembly as multi-body .SLDPRT containing all components, restoring previous preference afterward
+        ComVariant vPref = ComVariant::fromInt(kSwSaveAssemblyAsPartOptions);
+        ComVariant prevPrefRes;
+        bool hadPrevPref = swApp.invoke(L"GetUserPreferenceIntegerValue", {vPref.raw()}, prevPrefRes, ignAsm);
+        long prevPrefVal = hadPrevPref ? prevPrefRes.asLong(kSwSaveAsmAsPart_AllComponents) : kSwSaveAsmAsPart_AllComponents;
+        {
+            ComVariant vAllComps = ComVariant::fromInt(kSwSaveAsmAsPart_AllComponents);
+            ComVariant r;
+            swApp.invoke(L"SetUserPreferenceIntegerValue", {vPref.raw(), vAllComps.raw()}, r, ignAsm);
+        }
+
+        ComVariant vOutP = ComVariant::fromUtf8(absOutPart);
+        ComVariant vVer = ComVariant::fromInt(kSwSaveAsCurrentVersion);
+        ComVariant vOpts = ComVariant::fromInt(kSwSaveAsOptions_Silent | kSwSaveAsOptions_Copy);
+        ComVariant saveRes;
+        std::string saveErr;
+        bool convOk = asmDoc.invoke(L"SaveAs3", {vOutP.raw(), vVer.raw(), vOpts.raw()}, saveRes, saveErr) &&
+                      saveRes.asLong(-1) == 0 && fs::exists(outputSldprtPath);
+
+        if (hadPrevPref) {
+            ComVariant vRestore = ComVariant::fromInt(prevPrefVal);
+            ComVariant r;
+            swApp.invoke(L"SetUserPreferenceIntegerValue", {vPref.raw(), vRestore.raw()}, r, ignAsm);
+        }
+        if (!asmAlreadyOpen && !asmTitle.empty()) {
+            ComVariant vt = ComVariant::fromUtf8(asmTitle);
+            ComVariant r;
+            swApp.invoke(L"CloseDoc", {vt.raw()}, r, ignAsm);
+        }
+        if (!convOk) {
+            errorOut = "SolidWorks failed converting .SLDASM to .SLDPRT: " + saveErr;
+            return false;
+        }
+    }
 
     // Open copied .SLDPRT (writable)
     std::string absOut = fs::absolute(outputSldprtPath).string();
@@ -526,6 +774,29 @@ bool SolidWorksBridge::exportOptimizedSldprt(const std::filesystem::path& origin
     ComObject skMgr(skMgrRes.asDispatchAddRef(), false);
     ComObject featMgr(featMgrRes.asDispatchAddRef(), false);
     ComObject selMgr(selMgrRes.asDispatchAddRef(), false);
+
+    // Freeze SolidWorks FeatureManager tree & viewport repaints during automated sketch/cut creation
+    ComObject activeViewObj;
+    {
+        ComVariant viewRes;
+        if (modelDoc.getProperty(L"ActiveView", viewRes, ign) && viewRes.isDispatch()) {
+            activeViewObj = ComObject(viewRes.asDispatchAddRef(), false);
+        }
+        ComVariant vFalseFreeze = ComVariant::fromBool(false);
+        featMgr.setProperty(L"EnableFeatureTree", vFalseFreeze.raw(), ign);
+        featMgr.setProperty(L"EnableFeatureTreeWindow", vFalseFreeze.raw(), ign);
+        if (activeViewObj.valid()) {
+            activeViewObj.setProperty(L"EnableGraphicsUpdate", vFalseFreeze.raw(), ign);
+        }
+    }
+    auto restoreSwUi = [&]() {
+        ComVariant vTrueRestore = ComVariant::fromBool(true);
+        featMgr.setProperty(L"EnableFeatureTree", vTrueRestore.raw(), ign);
+        featMgr.setProperty(L"EnableFeatureTreeWindow", vTrueRestore.raw(), ign);
+        if (activeViewObj.valid()) {
+            activeViewObj.setProperty(L"EnableGraphicsUpdate", vTrueRestore.raw(), ign);
+        }
+    };
 
     int boardsCutSuccess = 0;
     int sketchesAdded = 0;
@@ -723,7 +994,7 @@ bool SolidWorksBridge::exportOptimizedSldprt(const std::filesystem::path& origin
 
             int totalSegs = 0;
             for (const auto& rawLoop : spec.cutoutLoops3dMm) {
-                std::vector<Vec3> loop = simplifyClosedLoop3d(rawLoop, 0.08);
+                std::vector<Vec3> loop = simplifyClosedLoop3d(rawLoop, 0.045);
                 if (loop.size() < 3) continue;
                 std::vector<std::pair<double, double>> skPts;
                 skPts.reserve(loop.size());
@@ -820,7 +1091,8 @@ bool SolidWorksBridge::exportOptimizedSldprt(const std::filesystem::path& origin
         }
     }
 
-    // Rebuild & Save copied .SLDPRT
+    // Restore SolidWorks UI updates, then Rebuild & Save copied .SLDPRT
+    restoreSwUi();
     {
         ComVariant r;
         modelDoc.invoke(L"ForceRebuild3", {ComVariant::fromBool(false).raw()}, r, ign);

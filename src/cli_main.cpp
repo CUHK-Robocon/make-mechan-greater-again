@@ -6,6 +6,7 @@
 #include "sw_bridge/SolidWorksBridge.hpp"
 
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRepGProp.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -14,11 +15,17 @@
 #include <STEPControl_Writer.hxx>
 #include <TopoDS_Compound.hxx>
 #include <BRep_Builder.hxx>
+#include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
+#include <gp_Trsf.hxx>
 
+#include <chrono>
+#include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 
 namespace {
 
@@ -109,19 +116,239 @@ void printSessionSummary(const bto::SessionManifest& m) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::cout << "Tunpo CLI v" TUNPO_VERSION_STR " (SolidWorks COM available: "
+    std::cout << "MechKit CLI v" MECHKIT_VERSION_STR " (SolidWorks COM available: "
               << (bto::SolidWorksBridge::isSolidWorksAvailable() ? "YES" : "NO") << ")\n";
 
     if (argc < 2) {
         std::cout << "Usage:\n"
-                  << "  tunpo_cli --self-test\n"
-                  << "  tunpo_cli --test-opt\n"
-                  << "  tunpo_cli --test-export\n"
-                  << "  tunpo_cli <path/to/file.SLDPRT or .STEP>\n";
+                  << "  mechkit_cli --self-test\n"
+                  << "  mechkit_cli --test-opt\n"
+                  << "  mechkit_cli --test-export\n"
+                  << "  mechkit_cli --test-tube-pdf\n"
+                  << "  mechkit_cli --test-import-merge\n"
+                  << "  mechkit_cli <path/to/file.SLDPRT, .SLDASM, or .STEP>\n";
         return 0;
     }
 
     std::string arg = argv[1];
+    if (arg == "--test-import-merge") {
+        auto testDir = std::filesystem::temp_directory_path() / "BoardTopOpt_SelfTest" / "import_merge_test";
+        std::filesystem::create_directories(testDir);
+        auto partAPath = testDir / "part_a.step";
+        auto partBPath = testDir / "part_b.step";
+
+        auto writeBoxStep = [](const std::filesystem::path& outPath, double ox, double oy, double oz,
+                               double sx, double sy, double sz) -> bool {
+            TopoDS_Shape box = BRepPrimAPI_MakeBox(gp_Pnt(ox, oy, oz), sx, sy, sz).Shape();
+            STEPControl_Writer writer;
+            if (writer.Transfer(box, STEPControl_AsIs) != IFSelect_RetDone) return false;
+            return writer.Write(outPath.string().c_str()) == IFSelect_RetDone;
+        };
+
+        if (!writeBoxStep(partAPath, 0.0, 0.0, 0.0, 80.0, 60.0, 3.0) ||
+            !writeBoxStep(partBPath, 120.0, 0.0, 0.0, 40.0, 40.0, 20.0)) {
+            std::cerr << "Failed generating synthetic STEP files for import merge test.\n";
+            return 1;
+        }
+
+        bto::LoadedSession session;
+        std::string err;
+        if (!bto::CadImporter::importSourceFile(partAPath, session, err)) {
+            std::cerr << "Import part_a failed: " << err << "\n";
+            return 1;
+        }
+        if (session.manifest.bodies.empty()) {
+            std::cerr << "part_a had no bodies!\n";
+            return 1;
+        }
+        session.manifest.bodies[0].userVerified = true;
+        const std::string partAStr = session.manifest.sourceFilePaths.front();
+
+        bto::LoadedSession partB;
+        if (!bto::CadImporter::importSourceFile(partBPath, partB, err)) {
+            std::cerr << "Import part_b failed: " << err << "\n";
+            return 1;
+        }
+        bto::CadImporter::mergeImportedSession(session, std::move(partB), {});
+
+        bool mergeOk = (session.manifest.sourceFilePaths.size() == 2 &&
+                        session.manifest.bodies.size() == 2 &&
+                        session.shapes.size() == 2 &&
+                        session.meshes.size() == 2 &&
+                        session.manifest.bodies[0].userVerified == true &&
+                        session.manifest.bodies[0].id != session.manifest.bodies[1].id &&
+                        session.meshes[0].bodyId == session.manifest.bodies[0].id &&
+                        session.meshes[1].bodyId == session.manifest.bodies[1].id);
+        if (!mergeOk) {
+            std::cerr << "Additive merge assertions failed!\n";
+            return 2;
+        }
+        const int partBIdBeforeOverwrite = session.manifest.bodies[1].id;
+        session.manifest.bodies[1].userVerified = true;
+
+        bto::LoadedSession partAReload;
+        if (!bto::CadImporter::importSourceFile(partAPath, partAReload, err)) {
+            std::cerr << "Re-import part_a failed: " << err << "\n";
+            return 1;
+        }
+        bto::CadImporter::mergeImportedSession(session, std::move(partAReload), {partAStr});
+
+        bool overwriteOk = (session.manifest.sourceFilePaths.size() == 2 &&
+                            session.manifest.bodies.size() == 2 &&
+                            session.shapes.size() == 2 &&
+                            session.meshes.size() == 2 &&
+                            session.manifest.bodies[0].id == partBIdBeforeOverwrite &&
+                            session.manifest.bodies[0].userVerified == true &&
+                            session.manifest.bodies[1].userVerified == false &&
+                            session.manifest.bodies[0].id != session.manifest.bodies[1].id &&
+                            session.meshes[0].bodyId == session.manifest.bodies[0].id &&
+                            session.meshes[1].bodyId == session.manifest.bodies[1].id);
+        if (!overwriteOk) {
+            std::cerr << "Overwrite replace assertions failed!\n";
+            return 2;
+        }
+
+        bto::CadImporter::removeSourceFileFromSession(session, partAStr);
+        bool removeOk = (session.manifest.sourceFilePaths.size() == 1 &&
+                         session.manifest.bodies.size() == 1 &&
+                         session.shapes.size() == 1 &&
+                         session.meshes.size() == 1 &&
+                         session.manifest.bodies[0].id == partBIdBeforeOverwrite);
+        if (!removeOk) {
+            std::cerr << "Remove source file assertions failed!\n";
+            return 2;
+        }
+
+        std::cout << "IMPORT MERGE TEST PASSED!\n";
+        return 0;
+    }
+    if (arg == "--test-tube-pdf") {
+        auto testDir = std::filesystem::temp_directory_path() / "BoardTopOpt_SelfTest" / "tube_pdf_test";
+        std::filesystem::create_directories(testDir);
+        auto testStep = testDir / "12X25_AL_part1.step";
+
+        // Build 12x25x515mm hollow rectangular tube (wall 1.5mm) matching 12X25_AL_part1.SLDDRW
+        TopoDS_Shape outerBox = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 515.0, 25.0, 12.0).Shape();
+        TopoDS_Shape innerBox = BRepPrimAPI_MakeBox(gp_Pnt(-2.0, 1.5, 1.5), 519.0, 22.0, 9.0).Shape();
+        TopoDS_Shape rectTube = BRepAlgoAPI_Cut(outerBox, innerBox).Shape();
+
+        // 11 wide-face hole pairs (15.00mm pitch -> y=5.0 and y=20.0) along Z
+        const double wideXs[] = {3.75, 16.25, 36.25, 96.25, 156.25, 179.75, 284.75, 389.75, 446.00, 498.75, 511.25};
+        for (double x : wideXs) {
+            for (double y : {5.0, 20.0}) {
+                TopoDS_Shape hole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x, y, -1.0), gp_Dir(0.0, 0.0, 1.0)), 1.6, 14.0).Shape();
+                rectTube = BRepAlgoAPI_Cut(rectTube, hole).Shape();
+            }
+        }
+        // 2 narrow-face hole pairs (6.00mm pitch -> z=3.0 and z=9.0) along Y
+        for (double x : {166.25, 403.25}) {
+            for (double z : {3.0, 9.0}) {
+                TopoDS_Shape hole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x, -1.0, z), gp_Dir(0.0, 1.0, 0.0)), 1.6, 27.0).Shape();
+                rectTube = BRepAlgoAPI_Cut(rectTube, hole).Shape();
+            }
+        }
+
+        // Rotated 35-deg 3D duplicate of the same rectangular tube
+        gp_Trsf rotTrsf;
+        rotTrsf.SetRotation(gp_Ax1(gp_Pnt(0.0, 60.0, 0.0), gp_Dir(0.2, 0.3, 0.9)), 35.0 * 3.141592653589793 / 180.0);
+        gp_Trsf shiftTrsf;
+        shiftTrsf.SetTranslation(gp_Vec(0.0, 80.0, 20.0));
+        TopoDS_Shape rectTubeDup = BRepBuilderAPI_Transform(rectTube, shiftTrsf * rotTrsf, Standard_True).Shape();
+
+        // Round hollow tube (OD=25mm, ID=21mm, L=220mm) with 2 cross-drilled holes
+        TopoDS_Shape rOuter = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, -50.0, 0.0), gp_Dir(1.0, 0.0, 0.0)), 12.5, 220.0).Shape();
+        TopoDS_Shape rInner = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-2.0, -50.0, 0.0), gp_Dir(1.0, 0.0, 0.0)), 10.5, 224.0).Shape();
+        TopoDS_Shape roundTube = BRepAlgoAPI_Cut(rOuter, rInner).Shape();
+        for (double x : {20.0, 200.0}) {
+            TopoDS_Shape rh = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x, -50.0, -15.0), gp_Dir(0.0, 0.0, 1.0)), 2.5, 30.0).Shape();
+            roundTube = BRepAlgoAPI_Cut(roundTube, rh).Shape();
+        }
+
+        TopoDS_Compound comp;
+        BRep_Builder builder;
+        builder.MakeCompound(comp);
+        builder.Add(comp, rectTube);
+        builder.Add(comp, rectTubeDup);
+        builder.Add(comp, roundTube);
+
+        STEPControl_Writer writer;
+        if (writer.Transfer(comp, STEPControl_AsIs) != IFSelect_RetDone ||
+            writer.Write(testStep.string().c_str()) != IFSelect_RetDone) {
+            std::cerr << "Failed writing tube test STEP!\n";
+            return 1;
+        }
+
+        bto::LoadedSession session;
+        std::string err;
+        if (!bto::CadImporter::importSourceFile(testStep, session, err)) {
+            std::cerr << "Import failed: " << err << "\n";
+            return 1;
+        }
+        printSessionSummary(session.manifest);
+
+        bto::FabricationExportOptions fOpts;
+        fOpts.cleanExistingOutputs = true;
+        bto::FabricationExportSummary fSum;
+        if (!bto::CadExporter::exportFabrication(session, fOpts, fSum, err)) {
+            std::cerr << "Fabrication export failed: " << err << "\n";
+            return 1;
+        }
+
+        std::cout << "\n=== Tube PDF Export Summary ===\n";
+        std::cout << "  countTube = " << fSum.countTube << ", groupsTube = " << fSum.groupsTube.size() << "\n";
+        for (const auto& fp : fSum.exportedFiles) {
+            std::cout << "  Exported: " << fp.string() << "\n";
+        }
+
+        // Also export a direct standalone PDF for visual comparison
+        std::filesystem::path directRectPdf = testDir / "direct_12X25_AL_part1.pdf";
+        bto::TubePdfOptions tOpts;
+        tOpts.quantity = 2;
+        tOpts.partTitle = "X2_12X25_AL_part1";
+        if (!bto::CadExporter::writeTubePdf(rectTube, session.manifest.bodies[0], directRectPdf, tOpts, err)) {
+            std::cerr << "Direct Tube PDF failed: " << err << "\n";
+            return 1;
+        }
+        std::cout << "  Direct PDF: " << directRectPdf.string() << "\n";
+
+        auto readFileBytes = [](const std::filesystem::path& p) {
+            std::ifstream ifs(p, std::ios::binary);
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            return ss.str();
+        };
+
+        std::string rectBytes = readFileBytes(directRectPdf);
+        bool pdfValid = (rectBytes.rfind("%PDF-1.4", 0) == 0 &&
+                         rectBytes.find("xref") != std::string::npos &&
+                         rectBytes.find("%%EOF") != std::string::npos);
+
+        const char* expectedLabels[] = {
+            "515.00", "25.00", "12.00", "15.00", "6.00",
+            "3.75", "16.25", "36.25", "96.25", "156.25", "179.75",
+            "284.75", "389.75", "446.00", "498.75", "511.25",
+            "166.25", "403.25", "X2_12X25_AL_part1"
+        };
+        bool labelsOk = true;
+        for (const char* lbl : expectedLabels) {
+            if (rectBytes.find(lbl) == std::string::npos) {
+                std::cerr << "Missing expected label in PDF: " << lbl << "\n";
+                labelsOk = false;
+            }
+        }
+
+        bool hasX2Group = false;
+        for (const auto& grp : fSum.groupsTube) {
+            if (grp.quantity == 2) hasX2Group = true;
+        }
+
+        if (pdfValid && labelsOk && fSum.countTube == 3 && fSum.groupsTube.size() == 2 && hasX2Group) {
+            std::cout << "TUBE PDF TEST PASSED!\n";
+            return 0;
+        }
+        std::cerr << "TUBE PDF TEST FAILED!\n";
+        return 2;
+    }
     if (arg == "--test-export") {
         auto testStep = std::filesystem::temp_directory_path() / "BoardTopOpt_SelfTest" / "synthetic_frame.step";
         if (!generateSyntheticFrameStep(testStep)) {
@@ -496,10 +723,13 @@ int main(int argc, char** argv) {
 
     bto::LoadedSession session;
     std::string err;
+    auto t0 = std::chrono::steady_clock::now();
     bool ok = bto::CadImporter::importSourceFile(
         arg, session, err,
-        [](const std::string& msg, float p) {
-            std::cout << "  [" << static_cast<int>(p * 100) << "%] " << msg << "\n";
+        [t0](const std::string& msg, float p) {
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0).count();
+            std::cout << "  [" << std::setw(5) << ms << "ms " << std::setw(3) << static_cast<int>(p * 100) << "%] " << msg << std::endl;
         });
     if (!ok) {
         std::cerr << "Error: " << err << "\n";

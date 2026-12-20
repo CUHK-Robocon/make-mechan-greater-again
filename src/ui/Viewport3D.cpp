@@ -158,12 +158,27 @@ bool Viewport3D::init() {
 }
 
 void Viewport3D::shutdown() {
+    clearThumbnails();
     clearMeshes();
+    if (thumbDepthRbo_) { glDeleteRenderbuffers(1, &thumbDepthRbo_); thumbDepthRbo_ = 0; }
+    if (thumbFbo_)      { glDeleteFramebuffers(1, &thumbFbo_); thumbFbo_ = 0; }
+    thumbRboW_ = 0;
+    thumbRboH_ = 0;
     if (colorTex_) { glDeleteTextures(1, &colorTex_); colorTex_ = 0; }
     if (depthRbo_) { glDeleteRenderbuffers(1, &depthRbo_); depthRbo_ = 0; }
     if (fbo_)      { glDeleteFramebuffers(1, &fbo_); fbo_ = 0; }
     if (solidProg_){ glDeleteProgram(solidProg_); solidProg_ = 0; }
     if (lineProg_) { glDeleteProgram(lineProg_); lineProg_ = 0; }
+}
+
+void Viewport3D::clearThumbnails() {
+    for (auto& pt : partThumbs_) {
+        if (pt.texId) {
+            glDeleteTextures(1, &pt.texId);
+            pt.texId = 0;
+        }
+    }
+    partThumbs_.clear();
 }
 
 void Viewport3D::clearMeshes() {
@@ -178,6 +193,7 @@ void Viewport3D::clearMeshes() {
 }
 
 void Viewport3D::setMeshes(const std::vector<BodyMesh>& meshes) {
+    clearThumbnails();
     clearMeshes();
     gpuMeshes_.reserve(meshes.size());
 
@@ -331,7 +347,8 @@ unsigned int Viewport3D::render(int width,
                                 int height,
                                 const std::vector<BodyRecord>& bodies,
                                 int selectedBodyId,
-                                bool showEdges) {
+                                bool showEdges,
+                                const std::string& sourceFileFilter) {
     ensureFbo(width, height);
 
     std::unordered_map<int, const BodyRecord*> recMap;
@@ -368,6 +385,7 @@ unsigned int Viewport3D::render(int width,
     for (const auto& gm : gpuMeshes_) {
         auto it = recMap.find(gm.bodyId);
         if (it == recMap.end() || !it->second->visible) continue;
+        if (!sourceFileFilter.empty() && it->second->sourceFilePath != sourceFileFilter) continue;
         if (!gm.vao || gm.indexCount == 0) continue;
 
         auto c = categoryColor(it->second->verifiedCategory);
@@ -390,6 +408,7 @@ unsigned int Viewport3D::render(int width,
         for (const auto& gm : gpuMeshes_) {
             auto it = recMap.find(gm.bodyId);
             if (it == recMap.end() || !it->second->visible) continue;
+            if (!sourceFileFilter.empty() && it->second->sourceFilePath != sourceFileFilter) continue;
             if (!gm.edgeVao || gm.edgeVertCount == 0) continue;
 
             if (gm.bodyId == selectedBodyId) {
@@ -410,11 +429,139 @@ unsigned int Viewport3D::render(int width,
     return colorTex_;
 }
 
+unsigned int Viewport3D::getPartThumbnail(const std::string& sourceFileFilter,
+                                          int width,
+                                          int height,
+                                          const std::vector<BodyRecord>& bodies,
+                                          bool showEdges) {
+    width = std::max(width, 32);
+    height = std::max(height, 32);
+
+    for (const auto& pt : partThumbs_) {
+        if (pt.sourceKey == sourceFileFilter && pt.width == width && pt.height == height && pt.texId != 0) {
+            return pt.texId;
+        }
+    }
+
+    GLint prevVp[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_VIEWPORT, prevVp);
+
+    glm::vec3 bmin(std::numeric_limits<float>::max());
+    glm::vec3 bmax(std::numeric_limits<float>::lowest());
+    bool anyMatch = false;
+    std::unordered_map<int, const BodyRecord*> recMap;
+    recMap.reserve(bodies.size());
+    for (const auto& b : bodies) {
+        recMap[b.id] = &b;
+        if (!sourceFileFilter.empty() && b.sourceFilePath != sourceFileFilter) continue;
+        anyMatch = true;
+        bmin = glm::min(bmin, glm::vec3(static_cast<float>(b.bboxMin.x),
+                                        static_cast<float>(b.bboxMin.y),
+                                        static_cast<float>(b.bboxMin.z)));
+        bmax = glm::max(bmax, glm::vec3(static_cast<float>(b.bboxMax.x),
+                                        static_cast<float>(b.bboxMax.y),
+                                        static_cast<float>(b.bboxMax.z)));
+    }
+    if (!anyMatch) {
+        bmin = glm::vec3(-10.0f);
+        bmax = glm::vec3(10.0f);
+    }
+
+    unsigned int texId = 0;
+    glGenTextures(1, &texId);
+    glBindTexture(GL_TEXTURE_2D, texId);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    if (!thumbFbo_) glGenFramebuffers(1, &thumbFbo_);
+    glBindFramebuffer(GL_FRAMEBUFFER, thumbFbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texId, 0);
+
+    if (!thumbDepthRbo_) glGenRenderbuffers(1, &thumbDepthRbo_);
+    if (thumbRboW_ != width || thumbRboH_ != height) {
+        glBindRenderbuffer(GL_RENDERBUFFER, thumbDepthRbo_);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, thumbDepthRbo_);
+        thumbRboW_ = width;
+        thumbRboH_ = height;
+    }
+
+    glViewport(0, 0, width, height);
+    glEnable(GL_DEPTH_TEST);
+    glClearColor(0.13f, 0.15f, 0.19f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    glm::vec3 target = 0.5f * (bmin + bmax);
+    float diag = glm::length(bmax - bmin);
+    float dist = std::max(diag * 1.45f, 25.0f);
+    constexpr float kYaw = 0.78f;
+    constexpr float kPitch = 0.45f;
+    glm::vec3 camPos = target + glm::vec3(
+        dist * std::cos(kPitch) * std::cos(kYaw),
+        dist * std::cos(kPitch) * std::sin(kYaw),
+        dist * std::sin(kPitch)
+    );
+    glm::mat4 view = glm::lookAt(camPos, target, glm::vec3(0.0f, 0.0f, 1.0f));
+    float aspect = static_cast<float>(width) / static_cast<float>(height);
+    float nearP = std::max(dist * 0.005f, 0.5f);
+    float farP = std::max(dist * 20.0f, 5000.0f);
+    glm::mat4 proj = glm::perspective(glm::radians(42.0f), aspect, nearP, farP);
+    glm::mat4 model(1.0f);
+    glm::mat4 mvp = proj * view * model;
+
+    glUseProgram(solidProg_);
+    glUniformMatrix4fv(glGetUniformLocation(solidProg_, "uMVP"), 1, GL_FALSE, glm::value_ptr(mvp));
+    glUniformMatrix4fv(glGetUniformLocation(solidProg_, "uModel"), 1, GL_FALSE, glm::value_ptr(model));
+    glUniform3fv(glGetUniformLocation(solidProg_, "uCamPos"), 1, glm::value_ptr(camPos));
+    int colLoc = glGetUniformLocation(solidProg_, "uColor");
+
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1.0f, 1.0f);
+    for (const auto& gm : gpuMeshes_) {
+        auto it = recMap.find(gm.bodyId);
+        if (it == recMap.end()) continue;
+        if (!sourceFileFilter.empty() && it->second->sourceFilePath != sourceFileFilter) continue;
+        if (!gm.vao || gm.indexCount == 0) continue;
+
+        auto c = categoryColor(it->second->verifiedCategory);
+        glUniform4f(colLoc, c[0], c[1], c[2], c[3]);
+        glBindVertexArray(gm.vao);
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(gm.indexCount), GL_UNSIGNED_INT, nullptr);
+    }
+    glDisable(GL_POLYGON_OFFSET_FILL);
+
+    if (showEdges) {
+        glUseProgram(lineProg_);
+        glUniformMatrix4fv(glGetUniformLocation(lineProg_, "uMVP"), 1, GL_FALSE, glm::value_ptr(mvp));
+        glUniform4f(glGetUniformLocation(lineProg_, "uColor"), 0.08f, 0.09f, 0.11f, 0.85f);
+        glLineWidth(1.0f);
+        for (const auto& gm : gpuMeshes_) {
+            auto it = recMap.find(gm.bodyId);
+            if (it == recMap.end()) continue;
+            if (!sourceFileFilter.empty() && it->second->sourceFilePath != sourceFileFilter) continue;
+            if (!gm.edgeVao || gm.edgeVertCount == 0) continue;
+            glBindVertexArray(gm.edgeVao);
+            glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(gm.edgeVertCount));
+        }
+    }
+
+    glBindVertexArray(0);
+    glUseProgram(0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+
+    partThumbs_.push_back({sourceFileFilter, texId, width, height});
+    return texId;
+}
+
 int Viewport3D::pickBody(float localX,
                          float localY,
                          int viewW,
                          int viewH,
-                         const std::vector<BodyRecord>& bodies) const {
+                         const std::vector<BodyRecord>& bodies,
+                         const std::string& sourceFileFilter) const {
     if (viewW <= 0 || viewH <= 0) return -1;
 
     float ndcX = (2.0f * localX) / static_cast<float>(viewW) - 1.0f;
@@ -435,7 +582,10 @@ int Viewport3D::pickBody(float localX,
     );
 
     std::unordered_map<int, bool> visMap;
-    for (const auto& b : bodies) visMap[b.id] = b.visible;
+    for (const auto& b : bodies) {
+        bool matchSource = sourceFileFilter.empty() || (b.sourceFilePath == sourceFileFilter);
+        visMap[b.id] = b.visible && matchSource;
+    }
 
     int bestBodyId = -1;
     float bestT = std::numeric_limits<float>::max();

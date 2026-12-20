@@ -1,22 +1,22 @@
-; Tunpo v0.0.2 Windows x64 Installer Script (NSIS Modern UI 2)
+; MechKit Windows x64 Installer Script (NSIS Modern UI 2)
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "FileFunc.nsh"
 
-!define APP_NAME "Tunpo"
+!define APP_NAME "MechKit"
 !ifndef APP_VERSION
   !define APP_VERSION "0.0.3"
 !endif
-!define APP_PUBLISHER "Tunpo"
-!define APP_DESC "Board Parts Topology Optimization"
-!define APP_EXE "Tunpo.exe"
+!define APP_PUBLISHER "MechKit"
+!define APP_DESC "CAD Automation & Fabrication Suite"
+!define APP_EXE "MechKit.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 
 !ifndef STAGE_DIR
-  !define STAGE_DIR "..\dist\Tunpo-${APP_VERSION}-win64"
+  !define STAGE_DIR "..\dist\MechKit-${APP_VERSION}-win64"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "..\dist\Tunpo-${APP_VERSION}-win64-setup.exe"
+  !define OUT_FILE "..\dist\MechKit-${APP_VERSION}-win64-setup.exe"
 !endif
 
 Name "${APP_NAME} ${APP_VERSION}"
@@ -59,12 +59,12 @@ Function .onInit
   ReadRegStr $PrevVersion HKLM "${UNINST_KEY}" "DisplayVersion"
   IfErrors done
   StrCmp $PrevVersion "" done
-  MessageBox MB_ICONINFORMATION|MB_OKCANCEL "Tunpo $PrevVersion is already installed on this PC.$\r$\n$\r$\nClick OK to upgrade in-place to Tunpo ${APP_VERSION}. Your UI preferences will be preserved." IDOK done
+  MessageBox MB_ICONINFORMATION|MB_OKCANCEL "MechKit $PrevVersion is already installed on this PC.$\r$\n$\r$\nClick OK to upgrade in-place to MechKit ${APP_VERSION}. Your UI preferences will be preserved." IDOK done
   Abort
 done:
 FunctionEnd
 
-Section "Tunpo Core (Required)" SecCore
+Section "MechKit Core (Required)" SecCore
   SectionIn RO
   SetOutPath "$INSTDIR"
 
@@ -76,11 +76,12 @@ checkRunning:
   FileClose $0
   Goto cleanStale
 appRunning:
-  MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "Tunpo.exe is currently running.$\r$\nPlease close Tunpo and click Retry to upgrade to ${APP_NAME} ${APP_VERSION}." IDRETRY checkRunning
+  MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "MechKit.exe is currently running.$\r$\nPlease close MechKit and click Retry to upgrade to ${APP_NAME} ${APP_VERSION}." IDRETRY checkRunning
   Abort
 cleanStale:
   Delete "$INSTDIR\*.dll"
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\mechkit_cli.exe"
   Delete "$INSTDIR\tunpo_cli.exe"
 
   ; Copy all staged executables, bundled runtime DLLs, and docs

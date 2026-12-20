@@ -398,6 +398,8 @@ BoardOptSetup BoardSimilarity::mapSetup(const BoardOptSetup& srcSetup,
         double len = std::hypot(d.x, d.y);
         dst.config.customSymmetryAxis.dir = (len > 1e-9) ? Vec2{d.x / len, d.y / len} : Vec2{0.0, 1.0};
         dst.config.customSymmetryAxis.errorMm = srcSetup.config.customSymmetryAxis.errorMm;
+        dst.config.customSymmetryAxis.isCircular = srcSetup.config.customSymmetryAxis.isCircular;
+        dst.config.customSymmetryAxis.detectedRotOrder = srcSetup.config.customSymmetryAxis.detectedRotOrder;
     } else {
         dst.config.customSymmetryAxis = TrussOptimizer::detectSymmetryAxis(dstBoard);
         dst.config.useCustomSymmetry = false;
@@ -510,6 +512,7 @@ TopOptResult BoardSimilarity::mapResult(const TopOptResult& srcResult,
             std::reverse(nc.rawPoly.begin(), nc.rawPoly.end());
         }
         nc.mirrorTwinIdx = cell.mirrorTwinIdx;
+        nc.symGroupId = cell.symGroupId;
         nc.enabled = cell.enabled;
         dstRes.pocketCells.push_back(std::move(nc));
     }
@@ -526,6 +529,8 @@ TopOptResult BoardSimilarity::mapResult(const TopOptResult& srcResult,
         double len = std::hypot(d.x, d.y);
         dstRes.detectedSymmetry.dir = (len > 1e-9) ? Vec2{d.x / len, d.y / len} : Vec2{0.0, 1.0};
         dstRes.detectedSymmetry.errorMm = srcResult.detectedSymmetry.errorMm;
+        dstRes.detectedSymmetry.isCircular = srcResult.detectedSymmetry.isCircular;
+        dstRes.detectedSymmetry.detectedRotOrder = srcResult.detectedSymmetry.detectedRotOrder;
     }
 
     // Recompute exact target board raster grid, density, mass, and FEA verification

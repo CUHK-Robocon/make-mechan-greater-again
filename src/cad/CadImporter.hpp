@@ -28,6 +28,22 @@ public:
                                  std::string& errorOut,
                                  const ProgressCallback& progress = nullptr);
 
+    static bool importSourceFiles(const std::vector<std::filesystem::path>& sourceFiles,
+                                  LoadedSession& outSession,
+                                  std::string& errorOut,
+                                  const ProgressCallback& progress = nullptr,
+                                  bool bypassSwCache = false);
+
+    // Merges newly imported session into an existing session without losing previous files/edits.
+    // Any files listed in replaceSourcePaths have their old bodies/entries replaced cleanly.
+    static void mergeImportedSession(LoadedSession& base,
+                                     LoadedSession&& incoming,
+                                     const std::vector<std::string>& replaceSourcePaths = {});
+
+    // Removes one imported source file and all of its bodies/shapes/meshes from the session.
+    static void removeSourceFileFromSession(LoadedSession& session,
+                                            const std::string& sourceFilePath);
+
     // Reloads an existing Step 2 temp session (folder or manifest.json)
     static bool loadExistingSession(const std::filesystem::path& sessionOrManifestPath,
                                     LoadedSession& outSession,
@@ -36,6 +52,9 @@ public:
 
     // Recomputes board geometry & contacts after user changes body categories in Step 2
     static void refreshAfterCategoryEdit(LoadedSession& session);
+
+    // Lazily writes per-body STEP files into sessionDir/bodies/ if not already staged on disk
+    static void ensurePerBodyStepsStaged(const LoadedSession& session);
 };
 
 } // namespace bto

@@ -3,9 +3,18 @@ setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
 set "REMOTE_URL=https://github.com/CUHK-Robocon/make-mechan-greater-again.git"
+set "APP_VER=0.0.0"
+if exist "%~dp0VERSION" (
+    for /f "usebackq tokens=*" %%V in ("%~dp0VERSION") do (
+        set "APP_VER=%%V"
+    )
+)
+set "APP_VER=!APP_VER: =!"
+set "TAG_NAME=v!APP_VER!"
 
 echo ============================================================
-echo   Tunpo GitHub Publisher
+echo   MechKit v!APP_VER! - GitHub Publisher
+echo   CAD Automation ^& Fabrication Suite
 echo   Target: %REMOTE_URL%
 echo ============================================================
 echo.
@@ -29,14 +38,14 @@ if errorlevel 1 (
 )
 
 if not exist ".git" (
-    echo [1/5] Initializing local Git repository ^(branch: main^)...
+    echo [1/6] Initializing local Git repository ^(branch: main^)...
     git init -b main
     if errorlevel 1 (
         git init
         git checkout -b main
     )
 ) else (
-    echo [1/5] Existing Git repository found.
+    echo [1/6] Existing Git repository found.
     git branch -M main
 )
 
@@ -53,7 +62,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [2/5] Configuring remote origin ^(CUHK-Robocon^)...
+echo [2/6] Configuring remote origin...
 git config credential.useHttpPath true
 git config --unset credential.https://github.com.username >nul 2>&1
 git remote get-url origin >nul 2>&1
@@ -64,16 +73,17 @@ if errorlevel 1 (
 )
 
 echo.
-echo [3/5] Staging source files ^(respecting .gitignore^)...
-git add .
+echo [3/6] Staging source files ^(respecting .gitignore, incl. renames/deletions^)...
+git add -A
 git status -s
 
 echo.
-echo [4/5] Committing changes...
+echo [4/6] Committing changes...
 git diff --cached --quiet
 if errorlevel 1 (
-    set /p COMMIT_MSG="Commit message (press Enter for 'Publish Tunpo v0.0.3'): "
-    if "!COMMIT_MSG!"=="" set "COMMIT_MSG=Publish Tunpo v0.0.3"
+    set "DEFAULT_MSG=Publish MechKit !TAG_NAME!"
+    set /p COMMIT_MSG="Commit message (Enter for '!DEFAULT_MSG!', Ctrl+C to cancel): "
+    if "!COMMIT_MSG!"=="" set "COMMIT_MSG=!DEFAULT_MSG!"
     git commit -m "!COMMIT_MSG!"
     if errorlevel 1 (
         echo [ERROR] git commit failed.
@@ -85,22 +95,53 @@ if errorlevel 1 (
 )
 
 echo.
-echo [5/5] Pushing to GitHub (origin main)...
-echo (If a browser or credential dialog opens, sign in with your GitHub account.)
+echo [5/6] Release tag check ^(!TAG_NAME!^)...
+git rev-parse -q --verify "refs/tags/!TAG_NAME!" >nul 2>&1
+if errorlevel 1 (
+    set "DO_TAG=N"
+    set /p DO_TAG="Create git tag !TAG_NAME! on HEAD? [y/N]: "
+    if /i "!DO_TAG!"=="y" (
+        git tag -a "!TAG_NAME!" -m "MechKit !TAG_NAME! - CAD Automation & Fabrication Suite"
+        if errorlevel 1 (
+            echo [WARN] Failed to create tag !TAG_NAME!. Continuing with push...
+        ) else (
+            echo Created tag !TAG_NAME!.
+        )
+    ) else (
+        echo Skipping tag creation.
+    )
+) else (
+    echo Tag !TAG_NAME! already exists.
+)
+
+echo.
+echo [6/6] Pushing to GitHub ^(origin main^)...
+echo ^(If a browser or credential dialog opens, sign in with your GitHub account.^)
 git push -u origin main
 if errorlevel 1 (
     echo.
-    echo [TIP] If the remote repository already had an initial commit ^(README/LICENSE^),
-    echo       run: git pull --rebase origin main  and then re-run this script.
+    echo [TIP] If the remote repository has new commits, run:
+    echo       git pull --rebase origin main
+    echo       and then re-run push_to_github.bat.
     pause
     exit /b 1
 )
 git push origin --tags
+if errorlevel 1 (
+    echo [WARN] Main branch pushed, but pushing tags returned an error.
+)
 
 echo.
 echo ============================================================
 echo   Push completed successfully!
 echo   Repo: https://github.com/CUHK-Robocon/make-mechan-greater-again
+if exist "dist\MechKit-!APP_VER!-win64-setup.exe" (
+    echo.
+    echo   Release artifacts ready in dist\:
+    echo     - dist\MechKit-!APP_VER!-win64-setup.exe
+    if exist "dist\MechKit-!APP_VER!-win64-portable.zip" echo     - dist\MechKit-!APP_VER!-win64-portable.zip
+    if exist "dist\latest.json" echo     - dist\latest.json
+)
 echo ============================================================
 echo.
 pause

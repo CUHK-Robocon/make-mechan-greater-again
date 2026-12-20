@@ -15,11 +15,19 @@ public:
     // Explicitly re-extracts BoardGeometryInfo if a user manually reclassifies an 'Other' body as 'Board' in Step 2.
     static bool extractBoardGeometry(const TopoDS_Shape& shape, BoardGeometryInfo& outInfo);
 
+    // Detects whether a Board B-Rep has 2.5D stepped pockets, chamfers, blind holes, countersinks, or 3D sculpted faces.
+    static bool detectBoardIs25D(const TopoDS_Shape& shape,
+                                 const BoardGeometryInfo& board,
+                                 std::string& reasonOut);
+
+    // Populates BodyRecord::fabKind, fabInclude, and fabReason from geometry + verifiedCategory + optResult.
+    static void classifyFabricationKind(const TopoDS_Shape& shape, BodyRecord& record);
+
     // Tessellates an OpenCASCADE shape into triangles + CAD edge polyline segments for OpenGL rendering & picking.
     static BodyMesh tessellateShape(const TopoDS_Shape& shape,
                                     int bodyId,
-                                    double linearDeflectionMm = 0.35,
-                                    double angularDeflectionRad = 0.35);
+                                    double linearDeflectionMm = 0.45,
+                                    double angularDeflectionRad = 0.40);
 };
 
 } // namespace bto

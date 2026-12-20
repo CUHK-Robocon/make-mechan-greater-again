@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <map>
+#include <numeric>
 #include <set>
 #include <vector>
 
@@ -405,21 +406,44 @@ void SimpOptimizer::rebuildAutoBoundaryConditions(const BoardGeometryInfo& board
             fixC.x /= static_cast<double>(setup.supports.size());
             fixC.y /= static_cast<double>(setup.supports.size());
         }
-        Vec2 farPt = board.outerContour2d.front();
-        double maxD = -1.0;
-        for (const auto& p : board.outerContour2d) {
-            double d = std::hypot(p.x - fixC.x, p.y - fixC.y);
-            if (d > maxD) { maxD = d; farPt = p; }
+        if (setup.config.enforceSymmetry && setup.config.useRotationalSymmetry &&
+            setup.config.rotationalSymmetryLines >= 2) {
+            SymmetryAxis2D sym = (setup.config.useCustomSymmetry && setup.config.customSymmetryAxis.valid)
+                                     ? setup.config.customSymmetryAxis
+                                     : TrussOptimizer::detectSymmetryAxis(board);
+            Vec2 rotCen = sym.valid ? sym.origin : fixC;
+            int rotN = std::clamp(setup.config.rotationalSymmetryLines, 2, 12);
+            double theta0 = (sym.valid ? std::atan2(sym.dir.y, sym.dir.x) : 0.0) +
+                            setup.config.rotationalAngleDeg * (3.14159265358979323846 / 180.0);
+            double maxR = 0.0;
+            for (const auto& p : board.outerContour2d) {
+                maxR = std::max(maxR, std::hypot(p.x - rotCen.x, p.y - rotCen.y));
+            }
+            double inset = std::max(4.0, setup.config.edgeKeepInMm + 2.5);
+            double rLoad = std::max(4.0, maxR - inset);
+            double rad = std::max(4.0, 2.2 * setup.config.elementSizeMm);
+            for (int k = 0; k < rotN; ++k) {
+                double a = theta0 + (2.0 * 3.14159265358979323846 * (static_cast<double>(k) + 0.5)) / static_cast<double>(rotN);
+                Vec2 lp{rotCen.x + rLoad * std::cos(a), rotCen.y + rLoad * std::sin(a)};
+                loadPts.push_back({-1, lp, rad, 2.5, "Auto Sym Rim " + std::to_string(k + 1)});
+            }
+        } else {
+            Vec2 farPt = board.outerContour2d.front();
+            double maxD = -1.0;
+            for (const auto& p : board.outerContour2d) {
+                double d = std::hypot(p.x - fixC.x, p.y - fixC.y);
+                if (d > maxD) { maxD = d; farPt = p; }
+            }
+            double dirX = farPt.x - fixC.x;
+            double dirY = farPt.y - fixC.y;
+            double len = std::hypot(dirX, dirY);
+            double inset = std::max(4.0, setup.config.edgeKeepInMm + 2.0);
+            if (len > inset * 2.0) {
+                farPt.x -= (dirX / len) * inset;
+                farPt.y -= (dirY / len) * inset;
+            }
+            loadPts.push_back({-1, farPt, std::max(4.5, 2.5 * setup.config.elementSizeMm), 2.5, "Auto Far Edge Load"});
         }
-        double dirX = farPt.x - fixC.x;
-        double dirY = farPt.y - fixC.y;
-        double len = std::hypot(dirX, dirY);
-        double inset = std::max(4.0, setup.config.edgeKeepInMm + 2.0);
-        if (len > inset * 2.0) {
-            farPt.x -= (dirX / len) * inset;
-            farPt.y -= (dirY / len) * inset;
-        }
-        loadPts.push_back({-1, farPt, std::max(4.5, 2.5 * setup.config.elementSizeMm), 2.5, "Auto Far Edge Load"});
     }
 
     if (loadPts.empty()) return;
@@ -570,12 +594,102 @@ bool SimpOptimizer::optimizeBoard(const BoardGeometryInfo& board,
     // (1 kg/m^3 = 1e3 g / 1e9 mm^3 = 1e-6 g/mm^3)
     const double massPerElemGrams = elemVolMm3 * workSetup.config.material.densityKgM3 * 1e-6;
 
-    // Resolve symmetry axis & build element-mirror map for C1 = C2 contour symmetry
+    // Resolve symmetry axis & build element-mirror / D_N rotational orbit groups
     SymmetryAxis2D sym = (workSetup.config.useCustomSymmetry && workSetup.config.customSymmetryAxis.valid)
                              ? workSetup.config.customSymmetryAxis
                              : TrussOptimizer::detectSymmetryAxis(board);
+    const bool useSym = (workSetup.config.enforceSymmetry && sym.valid);
+    const bool useRotSym = (useSym && workSetup.config.useRotationalSymmetry &&
+                            workSetup.config.rotationalSymmetryLines >= 2);
+    const int rotN = useRotSym ? std::clamp(workSetup.config.rotationalSymmetryLines, 2, 12) : 1;
+
     std::vector<int> mirrorElem(nElem, -1);
-    if (workSetup.config.enforceSymmetry && sym.valid) {
+    std::vector<std::vector<int>> symOrbits;
+
+    auto findElemNearWorld = [&](double wx, double wy) -> int {
+        int gxM = static_cast<int>(std::floor((wx - mesh.originU) / mesh.cellSizeMm));
+        int gyM = static_cast<int>(std::floor((wy - mesh.originV) / mesh.cellSizeMm));
+        int bestM = -1;
+        double bestD = 1.25 * mesh.cellSizeMm;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                int gxN = gxM + dx;
+                int gyN = gyM + dy;
+                if (gxN < 0 || gxN >= mesh.nx || gyN < 0 || gyN >= mesh.ny) continue;
+                int cand = mesh.gridToActiveElem[static_cast<size_t>(gyN * mesh.nx + gxN)];
+                if (cand < 0) continue;
+                double ccx = mesh.originU + (gxN + 0.5) * mesh.cellSizeMm;
+                double ccy = mesh.originV + (gyN + 0.5) * mesh.cellSizeMm;
+                double d = std::hypot(ccx - wx, ccy - wy);
+                if (d < bestD) {
+                    bestD = d;
+                    bestM = cand;
+                }
+            }
+        }
+        return bestM;
+    };
+
+    if (useRotSym) {
+        constexpr double kPi = 3.14159265358979323846;
+        double theta0 = std::atan2(sym.dir.y, sym.dir.x) + workSetup.config.rotationalAngleDeg * (kPi / 180.0);
+        sym.dir = {std::cos(theta0), std::sin(theta0)};
+        sym.detectedRotOrder = rotN;
+
+        std::vector<int> parent(nElem);
+        std::iota(parent.begin(), parent.end(), 0);
+        auto findRoot = [&](int x) {
+            while (parent[static_cast<size_t>(x)] != x) {
+                parent[static_cast<size_t>(x)] = parent[static_cast<size_t>(parent[static_cast<size_t>(x)])];
+                x = parent[static_cast<size_t>(x)];
+            }
+            return x;
+        };
+        auto unite = [&](int a, int b) {
+            if (a < 0 || b < 0) return;
+            if (mesh.elems[static_cast<size_t>(a)].state != CellDesign ||
+                mesh.elems[static_cast<size_t>(b)].state != CellDesign) return;
+            int ra = findRoot(a), rb = findRoot(b);
+            if (ra != rb) parent[static_cast<size_t>(rb)] = ra;
+        };
+
+        for (size_t e = 0; e < nElem; ++e) {
+            if (mesh.elems[e].state != CellDesign) continue;
+            const auto& el = mesh.elems[e];
+            double cx = mesh.originU + (el.gx + 0.5) * mesh.cellSizeMm;
+            double cy = mesh.originV + (el.gy + 0.5) * mesh.cellSizeMm;
+            double rx = cx - sym.origin.x;
+            double ry = cy - sym.origin.y;
+
+            // Dihedral D_N orbits: N rotations and N reflections
+            for (int k = 0; k < rotN; ++k) {
+                double ang = (2.0 * kPi * static_cast<double>(k)) / static_cast<double>(rotN);
+                double ca = std::cos(ang), sa = std::sin(ang);
+                if (k > 0) {
+                    int mRot = findElemNearWorld(sym.origin.x + rx * ca - ry * sa,
+                                                 sym.origin.y + rx * sa + ry * ca);
+                    unite(static_cast<int>(e), mRot);
+                }
+                double refAngle = theta0 + 0.5 * ang;
+                double dxA = std::cos(refAngle), dyA = std::sin(refAngle);
+                double nxA = -dyA, nyA = dxA;
+                double sd = rx * nxA + ry * nyA;
+                int mRef = findElemNearWorld(cx - 2.0 * sd * nxA, cy - 2.0 * sd * nyA);
+                unite(static_cast<int>(e), mRef);
+            }
+        }
+
+        std::map<int, std::vector<int>> compMap;
+        for (size_t e = 0; e < nElem; ++e) {
+            if (mesh.elems[e].state == CellDesign) {
+                compMap[findRoot(static_cast<int>(e))].push_back(static_cast<int>(e));
+            }
+        }
+        for (auto& [root, members] : compMap) {
+            (void)root;
+            if (members.size() >= 2) symOrbits.push_back(std::move(members));
+        }
+    } else if (useSym) {
         for (size_t e = 0; e < nElem; ++e) {
             const auto& el = mesh.elems[e];
             double cx = mesh.originU + (el.gx + 0.5) * mesh.cellSizeMm;
@@ -585,32 +699,21 @@ bool SimpOptimizer::optimizeBoard(const BoardGeometryInfo& board,
             double dot = relX * sym.dir.x + relY * sym.dir.y;
             double mxWorld = 2.0 * (sym.origin.x + dot * sym.dir.x) - cx;
             double myWorld = 2.0 * (sym.origin.y + dot * sym.dir.y) - cy;
-            int gxM = static_cast<int>(std::floor((mxWorld - mesh.originU) / mesh.cellSizeMm));
-            int gyM = static_cast<int>(std::floor((myWorld - mesh.originV) / mesh.cellSizeMm));
-            int bestM = -1;
-            double bestD = 1.25 * mesh.cellSizeMm;
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    int nx = gxM + dx;
-                    int ny = gyM + dy;
-                    if (nx < 0 || nx >= mesh.nx || ny < 0 || ny >= mesh.ny) continue;
-                    int cand = mesh.gridToActiveElem[static_cast<size_t>(ny * mesh.nx + nx)];
-                    if (cand < 0) continue;
-                    double ccx = mesh.originU + (nx + 0.5) * mesh.cellSizeMm;
-                    double ccy = mesh.originV + (ny + 0.5) * mesh.cellSizeMm;
-                    double d = std::hypot(ccx - mxWorld, ccy - myWorld);
-                    if (d < bestD) {
-                        bestD = d;
-                        bestM = cand;
-                    }
-                }
-            }
-            mirrorElem[e] = bestM;
+            mirrorElem[e] = findElemNearWorld(mxWorld, myWorld);
         }
     }
 
     auto symmetrizeDesign = [&](std::vector<double>& v) {
-        if (!workSetup.config.enforceSymmetry || !sym.valid) return;
+        if (!useSym) return;
+        if (useRotSym) {
+            for (const auto& orbit : symOrbits) {
+                double sum = 0.0;
+                for (int idx : orbit) sum += v[static_cast<size_t>(idx)];
+                double avg = sum / static_cast<double>(orbit.size());
+                for (int idx : orbit) v[static_cast<size_t>(idx)] = avg;
+            }
+            return;
+        }
         for (size_t i = 0; i < nElem; ++i) {
             int m = mirrorElem[i];
             if (m > static_cast<int>(i) &&

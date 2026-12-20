@@ -229,7 +229,7 @@ std::filesystem::path SessionManager::createTempSessionDir(const std::filesystem
     stamp << std::put_time(&tmBuf, "%Y%m%d_%H%M%S");
 
     std::string partStem = makeSafeFilename(sourceFile.stem().string());
-    fs::path root = fs::temp_directory_path() / "Tunpo_Sessions" / (partStem + "_" + stamp.str());
+    fs::path root = fs::temp_directory_path() / "MechKit_Sessions" / (partStem + "_" + stamp.str());
     fs::create_directories(root / "bodies");
     return root;
 }
@@ -244,6 +244,7 @@ bool SessionManager::saveManifest(const SessionManifest& manifest, std::string& 
         j["schemaVersion"] = manifest.schemaVersion;
         j["sessionId"] = manifest.sessionId;
         j["sourceFilePath"] = manifest.sourceFilePath;
+        j["sourceFilePaths"] = manifest.sourceFilePaths;
         j["sourcePartName"] = manifest.sourcePartName;
         j["sessionDir"] = manifest.sessionDir;
         j["createdAt"] = manifest.createdAt;
@@ -256,6 +257,8 @@ bool SessionManager::saveManifest(const SessionManifest& manifest, std::string& 
             jb["name"] = b.name;
             jb["material"] = b.material;
             jb["stepFile"] = b.stepFile;
+            jb["sourceFilePath"] = b.sourceFilePath;
+            jb["sourcePartName"] = b.sourcePartName;
             jb["predictedCategory"] = categoryToString(b.predictedCategory);
             jb["confidence"] = b.confidence;
             jb["classificationReason"] = b.classificationReason;
@@ -309,6 +312,14 @@ bool SessionManager::loadManifest(const std::filesystem::path& path,
         m.schemaVersion = j.value("schemaVersion", 1);
         m.sessionId = j.value("sessionId", std::string{});
         m.sourceFilePath = j.value("sourceFilePath", std::string{});
+        if (j.contains("sourceFilePaths") && j["sourceFilePaths"].is_array()) {
+            for (const auto& sp : j["sourceFilePaths"]) {
+                if (sp.is_string()) m.sourceFilePaths.push_back(sp.get<std::string>());
+            }
+        }
+        if (m.sourceFilePaths.empty() && !m.sourceFilePath.empty()) {
+            m.sourceFilePaths.push_back(m.sourceFilePath);
+        }
         m.sourcePartName = j.value("sourcePartName", std::string{});
         m.sessionDir = manifestPath.parent_path().string();
         m.createdAt = j.value("createdAt", std::string{});
@@ -321,6 +332,8 @@ bool SessionManager::loadManifest(const std::filesystem::path& path,
                 b.name = jb.value("name", std::string{});
                 b.material = jb.value("material", std::string{});
                 b.stepFile = jb.value("stepFile", std::string{});
+                b.sourceFilePath = jb.value("sourceFilePath", m.sourceFilePath);
+                b.sourcePartName = jb.value("sourcePartName", m.sourcePartName);
                 b.predictedCategory = categoryFromString(jb.value("predictedCategory", std::string{"other"}));
                 b.confidence = jb.value("confidence", 0.0);
                 b.classificationReason = jb.value("classificationReason", std::string{});
@@ -382,9 +395,14 @@ bool SessionManager::syncCategoryFolders(const SessionManifest& manifest, std::s
     }
 }
 
+std::filesystem::path SessionManager::getExportRootForSource(const std::filesystem::path& sourceFile) {
+    return sourceFile.parent_path() / "MechKit_Export";
+}
+
 std::filesystem::path SessionManager::getOutputDirForSource(const std::filesystem::path& sourceFile) {
-    std::string stem = sourceFile.stem().string();
-    return sourceFile.parent_path() / (stem + "_optimized");
+    std::string stem = makeSafeFilename(sourceFile.stem().string());
+    if (stem.empty()) stem = "part";
+    return getExportRootForSource(sourceFile) / stem;
 }
 
 } // namespace bto
